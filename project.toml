@@ -1,0 +1,18 @@
+[project]
+name = "tclremote"
+version = "0.1.0"
+description = "A remote control for TCL smart TVs: Google TV, Android TV, Roku TV and earlier TCL smart TVs on the same network."
+authors = ["Richard Ore <eqliqandfriends@gmail.com>"]
+license = "MIT"
+exclude = [".github/**", "assets/**", "docs/**", "tests/**", "tools/**"]
+
+[dependencies]
+zug = { git = "https://github.com/zuri-lang/zug" }
+
+[bundle]
+name = "TCL Remote"
+identifier = "io.mcfriend99.tclremote"
+icon = "assets/icon.icns"
+
+[bundle.info]
+NSLocalNetworkUsageDescription = "TCL Remote looks for TCL TVs on your network and sends them the buttons you press."

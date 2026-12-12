@@ -1,0 +1,161 @@
+/**
+ * @module identity
+ *
+ * The certificate this remote presents to Android TV and Google TV
+ * sets. A TV remembers the certificate it paired with, so the same one
+ * has to be shown on every later connection. It is made once, saved,
+ * and loaded from then on.
+ */
+
+import crypto
+
+import ....support.der
+import ....support.encoding { from_hex, strip_leading_zeros }
+
+# Ten years, which is how long the TV keeps trusting a pairing.
+var _LIFETIME = 10 * 365 * 86400
+
+/**
+ * A certificate and its private key, both PEM.
+ */
+class Identity {
+  /**
+   * @type string
+   */
+  var certificate_pem = ''
+
+  /**
+   * @type string
+   */
+  var key_pem = ''
+
+  @new(certificate_pem: string, key_pem: string) {
+    self.certificate_pem = certificate_pem
+    self.key_pem = key_pem
+  }
+
+  /**
+   * The modulus and exponent of this identity's public key, as the
+   * pairing secret needs them.
+   *
+   * @returns dict `{ modulus, exponent }`, big-endian bytes
+   */
+  public_key() {
+    var parts = crypto.pem.read(self.key_pem, nil)
+    return {
+      modulus: strip_leading_zeros(parts.n),
+      exponent: strip_leading_zeros(parts.e),
+    }
+  }
+
+  /**
+   * The identity as plain data, for saving.
+   *
+   * @returns dict
+   */
+  to_dict() {
+    return { certificate: self.certificate_pem, key: self.key_pem }
+  }
+
+  /**
+   * An identity read back from `to_dict()`.
+   *
+   * @param dict data
+   * @returns Identity
+   */
+  static from_dict(data: dict) {
+    return Identity(data.certificate, data.key)
+  }
+}
+
+def _name(common_name: string) {
+  return der.sequence([
+    der.set_of([
+      der.sequence([der.oid('2.5.4.3'), der.utf8_string(common_name)]),
+    ]),
+  ])
+}
+
+/**
+ * Makes a new RSA key and a self-signed certificate for it.
+ *
+ * The certificate matches what Android TV remotes are known to present:
+ * a 2048-bit key, a SHA-256 signature, the name as both subject and
+ * issuer, and that name again as a DNS alternative name.
+ *
+ * @param string common_name: the name the TV may show for this remote
+ * @returns Identity
+ */
+def generate(common_name: string) {
+  var pair = crypto.rsa.generate(2048)
+  var spki = der.read(der.pem_body(pair.public_pem))
+  var now = time().floor()
+
+  # A positive serial with its top bit clear, so it needs no padding.
+  var serial = crypto.random_bytes(8)
+  serial[0] = serial[0] & 0x7f | 0x01
+
+  var algorithm = der.sequence([der.oid(der.SHA256_WITH_RSA), der.null()])
+  var extensions = der.sequence([
+    der.sequence([
+      der.oid('2.5.29.19'),
+      der.octet_string(der.sequence([der.boolean(true), der.integer(0)])),
+    ]),
+    der.sequence([
+      der.oid('2.5.29.17'),
+      der.octet_string(der.sequence([der.implicit(2, common_name.to_bytes())])),
+    ]),
+  ])
+
+  var tbs = der.sequence([
+    der.explicit(0, der.integer(2)),
+    der.integer(serial),
+    algorithm,
+    _name(common_name),
+    der.sequence([
+      der.time_value(now - 86400),
+      der.time_value(now + _LIFETIME),
+    ]),
+    _name(common_name),
+    der.tlv(spki.tag, spki.content),
+    der.explicit(3, extensions),
+  ])
+
+  var signature = crypto.rsa.sign(pair.private_pem, tbs, 'sha256', 'pkcs1')
+  var certificate = der.sequence([tbs, algorithm, der.bit_string(signature)])
+
+  return Identity(der.to_pem('CERTIFICATE', certificate), pair.private_pem)
+}
+
+/**
+ * Works out the secret that proves both ends saw the same code.
+ *
+ * The TV shows six hexadecimal digits. The last four, as two bytes, are
+ * hashed after both public keys, and the first two must equal the first
+ * byte of that hash, which catches a mistyped code before the TV sees it.
+ *
+ * @param dict client: this remote's `{ modulus, exponent }`
+ * @param dict server: the TV's `{ modulus, exponent }`
+ * @param string code: the six digits shown on the TV
+ * @returns ?bytes the secret to send, or `nil` when the code cannot be
+ *    the one the TV shows
+ */
+def pairing_secret(client: dict, server: dict, code: string) {
+  import hash
+
+  var digits = code.trim()
+  if digits.length() != 6 or digits.match('/^[0-9a-fA-F]{6}$/') == false {
+    return nil
+  }
+  var input = bytes(0)
+  input.extend(client.modulus)
+  input.extend(client.exponent)
+  input.extend(server.modulus)
+  input.extend(server.exponent)
+  input.extend(from_hex(digits[2, 6]))
+  var secret = hash.sha256(input, true)
+  if secret[0] != from_hex(digits[0, 2])[0] {
+    return nil
+  }
+  return secret
+}

@@ -1,0 +1,160 @@
+/**
+ * @module encoding
+ *
+ * Small conversions the protocols share: hexadecimal text, big-endian
+ * unsigned numbers and calendar dates from Unix time.
+ */
+
+/**
+ * Raised when text that should be hexadecimal is not.
+ */
+class HexError < Error {}
+
+var _DIGITS = '0123456789abcdef'
+
+/**
+ * Writes bytes as lowercase hexadecimal, two digits a byte.
+ *
+ * @param bytes data
+ * @returns string
+ */
+def to_hex(data: bytes) {
+  var parts = []
+  iter var i = 0; i < data.length(); i++ {
+    var byte = data[i]
+    parts.append(_DIGITS[(byte >> 4) & 0xf] + _DIGITS[byte & 0xf])
+  }
+  return ''.join(parts)
+}
+
+/**
+ * Reads hexadecimal text back into bytes. Case does not matter.
+ *
+ * @param string text: an even number of hexadecimal digits
+ * @returns bytes
+ * @throws HexError When the text has an odd length or a character that
+ *    is not a hexadecimal digit
+ */
+def from_hex(text: string) {
+  var lower = text.lower()
+  if lower.length() % 2 != 0 {
+    raise HexError('hexadecimal text must have an even number of digits')
+  }
+  var out = bytes(0)
+  iter var i = 0; i < lower.length(); i += 2 {
+    var high = _DIGITS.index_of(lower[i])
+    var low = _DIGITS.index_of(lower[i + 1])
+    if high < 0 or low < 0 {
+      raise HexError('"${text}" is not hexadecimal')
+    }
+    out.append(high * 16 + low)
+  }
+  return out
+}
+
+/**
+ * Whether `text` is made only of hexadecimal digits.
+ *
+ * @param string text
+ * @returns bool
+ */
+def is_hex(text: string) {
+  return text.length() > 0 and text.match('/^[0-9a-fA-F]+$/') != false
+}
+
+/**
+ * Drops leading zero bytes, leaving at least one byte, so a number has
+ * one spelling however it was padded.
+ *
+ * @param bytes data
+ * @returns bytes
+ */
+def strip_leading_zeros(data: bytes) {
+  var start = 0
+  while start < data.length() - 1 and data[start] == 0 {
+    start++
+  }
+  return data[start, data.length()]
+}
+
+/**
+ * The shortest big-endian bytes for a non-negative whole number.
+ *
+ * @param number value
+ * @returns bytes
+ */
+def unsigned_bytes(value: number) {
+  if value < 0 {
+    raise ValueError('${value} is negative')
+  }
+  var digits = []
+  var rest = value.floor()
+  while rest > 0 {
+    digits.append(rest % 256)
+    rest = (rest / 256).floor()
+  }
+  if digits.is_empty() {
+    return bytes([0])
+  }
+  return bytes(digits.reverse())
+}
+
+/**
+ * Reads big-endian bytes as a non-negative number. Past six bytes the
+ * result loses precision, as every number does past 2^53.
+ *
+ * @param bytes data
+ * @returns number
+ */
+def read_unsigned(data: bytes) {
+  var value = 0
+  iter var i = 0; i < data.length(); i++ {
+    value = value * 256 + data[i]
+  }
+  return value
+}
+
+/**
+ * The UTC calendar date and time of a Unix time, worked out with the
+ * proleptic Gregorian calendar so no time zone database is involved.
+ *
+ * @param number seconds: seconds since 1970-01-01T00:00:00Z
+ * @returns dict `{ year, month, day, hour, minute, second }`
+ */
+def civil_time(seconds: number) {
+  var whole = seconds.floor()
+  var days = (whole / 86400).floor()
+  var rest = whole - days * 86400
+
+  # Howard Hinnant's days-to-civil algorithm, counting eras of 400
+  # years from 0000-03-01 so leap days fall at the end of each year.
+  var z = days + 719468
+  var era = (z / 146097).floor()
+  var day_of_era = z - era * 146097
+  var year_of_era = ((day_of_era -
+          (day_of_era / 1460).floor() +
+          (day_of_era / 36524).floor() -
+          (day_of_era / 146096).floor()) /
+      365)
+      .floor()
+  var year = year_of_era + era * 400
+  var day_of_year = day_of_era -
+      (365 * year_of_era +
+          (year_of_era / 4).floor() -
+          (year_of_era / 100).floor())
+  var shifted_month = ((5 * day_of_year + 2) / 153).floor()
+  var day = day_of_year - ((153 * shifted_month + 2) / 5).floor() + 1
+  var month = shifted_month < 10 ? shifted_month + 3 : shifted_month - 9
+  if month <= 2 {
+    year++
+  }
+
+  return {
+    year,
+    month,
+    day,
+    hour: (rest / 3600).floor(),
+    minute: ((rest % 3600) / 60).floor(),
+    second: rest % 60,
+  }
+}

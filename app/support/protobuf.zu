@@ -1,0 +1,394 @@
+/**
+ * @module protobuf
+ *
+ * The Protocol Buffers wire format, written and read by field number,
+ * which is all a fixed set of small messages needs. There is no schema:
+ * the caller knows which field holds what.
+ */
+
+/**
+ * Raised when bytes are not a well-formed message.
+ */
+class ProtobufError < Error {}
+
+var _TWO_32 = 4294967296
+
+/**
+ * Wire types, the low three bits of every field's key.
+ *
+ * @type dict
+ */
+var WIRE = { VARINT: 0, FIXED64: 1, LENGTH: 2, FIXED32: 5 }
+
+/**
+ * Encodes a number as a varint. Negative numbers are written as 64-bit
+ * two's complement, ten bytes long, as `int32` and `int64` fields are.
+ *
+ * @param number value: a whole number from -2^31 to 2^53
+ * @returns bytes
+ */
+def varint(value: number) {
+  var out = bytes(0)
+  if value < 0 {
+    # Sign extended to 64 bits: the low half holds the 32-bit two's
+    # complement, and the high half is all ones.
+    var low = value + _TWO_32
+    var bits = []
+    iter var i = 0; i < 32; i++ {
+      bits.append(low % 2)
+      low = (low / 2).floor()
+    }
+    iter var i = 0; i < 32; i++ {
+      bits.append(1)
+    }
+    iter var group = 0; group < 10; group++ {
+      var byte = 0
+      iter var bit = 6; bit >= 0; bit-- {
+        var index = group * 7 + bit
+        byte = byte * 2 + (index < 64 ? bits[index] : 0)
+      }
+      out.append(group < 9 ? byte + 0x80 : byte)
+    }
+    return out
+  }
+
+  var rest = value.floor()
+  while rest >= 128 {
+    out.append(rest % 128 + 0x80)
+    rest = (rest / 128).floor()
+  }
+  out.append(rest)
+  return out
+}
+
+/**
+ * Reads a varint at `offset`.
+ *
+ * A ten-byte varint with the sign bit set is read as a negative 32-bit
+ * number, which is what an `int32` field holds.
+ *
+ * @param bytes data
+ * @param number offset
+ * @returns ?dict `{ value, end }`, or `nil` when the data stops before
+ *    the varint does
+ * @throws ProtobufError When the varint is longer than ten bytes
+ */
+def read_varint(data: bytes, offset: number) {
+  var low = 0
+  var high = 0
+  var shift = 0
+  var at = offset
+  while true {
+    if at >= data.length() {
+      return nil
+    }
+    if at - offset >= 10 {
+      raise ProtobufError('varint is longer than ten bytes')
+    }
+    var byte = data[at]
+    var chunk = byte & 0x7f
+    at++
+
+    # The low 32 bits are kept apart from the rest so they stay exact
+    # even when the whole value would not fit in a number.
+    iter var bit = 0; bit < 7; bit++ {
+      var position = shift + bit
+      var set = (chunk >> bit) & 1
+      if set == 1 {
+        if position < 32 {
+          low += 2 ** position
+        } else if position < 64 {
+          high += 2 ** (position - 32)
+        }
+      }
+    }
+    shift += 7
+    if byte < 0x80 {
+      break
+    }
+  }
+
+  if high >= 2147483648 {
+    # The sign bit is set, so this is a negative 64-bit value. For a
+    # sign-extended int32 the high half is all ones and this is exact.
+    return { value: (high - _TWO_32) * _TWO_32 + low, end: at }
+  }
+  return { value: high * _TWO_32 + low, end: at }
+}
+
+/**
+ * Builds a message one field at a time. Each method returns the writer,
+ * so fields chain in the order they are written.
+ */
+class Writer {
+  var _out
+
+  @new() {
+    self._out = bytes(0)
+  }
+
+  _key(field: number, wire: number) {
+    self._out.extend(varint(field * 8 + wire))
+  }
+
+  /**
+   * Writes a varint field: `int32`, `uint32`, `int64`, an enum.
+   *
+   * @param number field
+   * @param number value
+   * @returns Writer this same writer
+   */
+  int(field: number, value: number) {
+    self._key(field, WIRE.VARINT)
+    self._out.extend(varint(value))
+    return self
+  }
+
+  /**
+   * Writes a `bool` field.
+   *
+   * @param number field
+   * @param bool value
+   * @returns Writer this same writer
+   */
+  bool(field: number, value: bool) {
+    return self.int(field, value ? 1 : 0)
+  }
+
+  /**
+   * Writes a length-delimited field from raw bytes: `bytes`, or a
+   * nested message already encoded.
+   *
+   * @param number field
+   * @param bytes data
+   * @returns Writer this same writer
+   */
+  raw(field: number, data: bytes) {
+    self._key(field, WIRE.LENGTH)
+    self._out.extend(varint(data.length()))
+    self._out.extend(data)
+    return self
+  }
+
+  /**
+   * Writes a `string` field as UTF-8.
+   *
+   * @param number field
+   * @param string text
+   * @returns Writer this same writer
+   */
+  string(field: number, text: string) {
+    return self.raw(field, text.to_bytes())
+  }
+
+  /**
+   * Writes a nested message.
+   *
+   * @param number field
+   * @param Writer message
+   * @returns Writer this same writer
+   */
+  message(field: number, message: Writer) {
+    return self.raw(field, message.to_bytes())
+  }
+
+  /**
+   * The encoded message.
+   *
+   * @returns bytes
+   */
+  to_bytes() {
+    return self._out.clone()
+  }
+}
+
+/**
+ * A decoded message: every field's values by field number, in the
+ * order they came. Varints are numbers, and length-delimited fields
+ * are bytes, to be read as text or decoded again as a nested message.
+ */
+class Message {
+  var _fields
+
+  @new(fields: dict) {
+    self._fields = fields
+  }
+
+  /**
+   * Whether the message has the field at all.
+   *
+   * @param number field
+   * @returns bool
+   */
+  has(field: number) {
+    return self._fields.contains(field)
+  }
+
+  /**
+   * Every value the field has, which is more than one for a repeated
+   * field.
+   *
+   * @param number field
+   * @returns list
+   */
+  all(field: number) {
+    return self._fields.get(field, [])
+  }
+
+  /**
+   * The field's last value, which is the one that counts for a field
+   * that is not repeated, or `fallback` when the field is absent.
+   *
+   * @param number field
+   * @param any fallback
+   * @returns any
+   */
+  get(field: number, fallback) {
+    var values = self._fields.get(field)
+    if values == nil or values.is_empty() {
+      return fallback
+    }
+    return values[values.length() - 1]
+  }
+
+  /**
+   * A varint field as a number, `0` when absent, as proto3 reads it.
+   *
+   * @param number field
+   * @returns number
+   */
+  int(field: number) {
+    var value = self.get(field, 0)
+    return is_number(value) ? value : 0
+  }
+
+  /**
+   * A `bool` field, `false` when absent.
+   *
+   * @param number field
+   * @returns bool
+   */
+  bool(field: number) {
+    return self.int(field) != 0
+  }
+
+  /**
+   * A `string` field, empty when absent.
+   *
+   * @param number field
+   * @returns string
+   */
+  string(field: number) {
+    var value = self.get(field, nil)
+    return is_bytes(value) ? value.to_string() : ''
+  }
+
+  /**
+   * A `bytes` field, empty when absent.
+   *
+   * @param number field
+   * @returns bytes
+   */
+  raw(field: number) {
+    var value = self.get(field, nil)
+    return is_bytes(value) ? value : bytes(0)
+  }
+
+  /**
+   * A nested message, empty when absent.
+   *
+   * @param number field
+   * @returns Message
+   */
+  message(field: number) {
+    return decode(self.raw(field))
+  }
+}
+
+/**
+ * Decodes a whole message.
+ *
+ * @param bytes data
+ * @returns Message
+ * @throws ProtobufError When the data is cut short or uses a wire type
+ *    that does not exist
+ */
+def decode(data: bytes) {
+  var fields = {}
+  var at = 0
+  while at < data.length() {
+    var key = read_varint(data, at)
+    if key == nil {
+      raise ProtobufError('field key is cut short')
+    }
+    at = key.end
+    var field = (key.value / 8).floor()
+    var wire = key.value % 8
+    var value = nil
+
+    if wire == WIRE.VARINT {
+      var number = read_varint(data, at)
+      if number == nil {
+        raise ProtobufError('varint is cut short')
+      }
+      value = number.value
+      at = number.end
+    } else if wire == WIRE.LENGTH {
+      var size = read_varint(data, at)
+      if size == nil or size.end + size.value > data.length() {
+        raise ProtobufError('length-delimited field is cut short')
+      }
+      value = data[size.end, size.end + size.value]
+      at = size.end + size.value
+    } else if wire == WIRE.FIXED64 or wire == WIRE.FIXED32 {
+      var width = wire == WIRE.FIXED64 ? 8 : 4
+      if at + width > data.length() {
+        raise ProtobufError('fixed-width field is cut short')
+      }
+      value = data[at, at + width]
+      at += width
+    } else {
+      raise ProtobufError('unknown wire type ${wire}')
+    }
+
+    if !fields.contains(field) {
+      fields[field] = []
+    }
+    fields[field].append(value)
+  }
+  return Message(fields)
+}
+
+/**
+ * Prefixes a message with its length as a varint, which is how both
+ * Android TV remote channels frame what they send.
+ *
+ * @param bytes message
+ * @returns bytes
+ */
+def frame(message: bytes) {
+  var out = varint(message.length())
+  out.extend(message)
+  return out
+}
+
+/**
+ * Takes every whole framed message off the front of `buffer`.
+ *
+ * @param bytes buffer: bytes received so far
+ * @returns dict `{ messages, rest }`: the complete messages, as bytes,
+ *    and whatever is left over waiting for more data
+ */
+def unframe(buffer: bytes) {
+  var messages = []
+  var at = 0
+  while at < buffer.length() {
+    var size = read_varint(buffer, at)
+    if size == nil or size.end + size.value > buffer.length() {
+      break
+    }
+    messages.append(buffer[size.end, size.end + size.value])
+    at = size.end + size.value
+  }
+  return { messages, rest: buffer[at, buffer.length()] }
+}

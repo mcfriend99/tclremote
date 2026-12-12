@@ -1,0 +1,263 @@
+/**
+ * @module messages
+ *
+ * The messages of the Android TV Remote protocol, version 2: the
+ * pairing exchange on one port and the remote control session on the
+ * other. Both are Protocol Buffers, each one framed by its length.
+ */
+
+import ....support.protobuf { Writer, decode }
+
+/**
+ * The port pairing happens on.
+ *
+ * @type number
+ */
+var PAIRING_PORT = 6467
+
+/**
+ * The port the remote control session uses.
+ *
+ * @type number
+ */
+var REMOTE_PORT = 6466
+
+/**
+ * Status codes of the pairing exchange.
+ *
+ * @type dict
+ */
+var STATUS = { OK: 200, ERROR: 400, BAD_CONFIGURATION: 401, BAD_SECRET: 402 }
+
+/**
+ * Which pairing message a field of the outer message holds.
+ *
+ * @type dict
+ */
+var PAIRING = {
+  REQUEST: 10,
+  REQUEST_ACK: 11,
+  OPTIONS: 20,
+  CONFIGURATION: 30,
+  CONFIGURATION_ACK: 31,
+  SECRET: 40,
+  SECRET_ACK: 41,
+}
+
+/**
+ * Which remote message a field of the outer message holds.
+ *
+ * @type dict
+ */
+var REMOTE = {
+  CONFIGURE: 1,
+  SET_ACTIVE: 2,
+  ERROR: 3,
+  PING_REQUEST: 8,
+  PING_RESPONSE: 9,
+  KEY_INJECT: 10,
+  IME_KEY_INJECT: 20,
+  IME_BATCH_EDIT: 21,
+  IME_SHOW_REQUEST: 22,
+  START: 40,
+  SET_VOLUME_LEVEL: 50,
+  APP_LINK_LAUNCH: 90,
+}
+
+/**
+ * How a key is pressed: in one go, or held and later let go.
+ *
+ * @type dict
+ */
+var DIRECTION = { START_LONG: 1, END_LONG: 2, SHORT: 3 }
+
+/**
+ * The features this remote offers the TV, as bits. The session uses
+ * the ones both sides have.
+ *
+ * @type dict
+ */
+var FEATURES = { PING: 1, KEY: 2, IME: 4, POWER: 32, VOLUME: 64, APP_LINK: 512 }
+
+/**
+ * Every feature this remote supports, combined.
+ *
+ * @type number
+ */
+var SUPPORTED_FEATURES = FEATURES.PING |
+    FEATURES.KEY |
+    FEATURES.IME |
+    FEATURES.POWER |
+    FEATURES.VOLUME |
+    FEATURES.APP_LINK
+
+# Pairing codes are six hexadecimal symbols, entered on this side.
+var _HEXADECIMAL = 3
+var _CODE_LENGTH = 6
+var _ROLE_INPUT = 1
+
+def _pairing(field: number, inner: Writer) {
+  return Writer().int(1, 2).int(2, STATUS.OK).message(field, inner).to_bytes()
+}
+
+def _encoding() {
+  return Writer().int(1, _HEXADECIMAL).int(2, _CODE_LENGTH)
+}
+
+/**
+ * The first pairing message, naming this remote.
+ *
+ * @param string client_name: shown on the TV while pairing
+ * @returns bytes
+ */
+def pairing_request(client_name: string) {
+  return _pairing(
+    PAIRING.REQUEST,
+    Writer().string(1, 'atvremote').string(2, client_name),
+  )
+}
+
+/**
+ * The encodings this remote can enter a code in, and its role.
+ *
+ * @returns bytes
+ */
+def pairing_options() {
+  return _pairing(
+    PAIRING.OPTIONS,
+    Writer().message(1, _encoding()).int(3, _ROLE_INPUT),
+  )
+}
+
+/**
+ * The encoding and role chosen, after which the TV shows its code.
+ *
+ * @returns bytes
+ */
+def pairing_configuration() {
+  return _pairing(
+    PAIRING.CONFIGURATION,
+    Writer().message(1, _encoding()).int(2, _ROLE_INPUT),
+  )
+}
+
+/**
+ * The secret worked out from the code on the TV.
+ *
+ * @param bytes secret
+ * @returns bytes
+ */
+def pairing_secret(secret: bytes) {
+  return _pairing(PAIRING.SECRET, Writer().raw(1, secret))
+}
+
+/**
+ * Reads a pairing message.
+ *
+ * @param bytes data
+ * @returns dict `{ status, kind }`, where `kind` is the `PAIRING` field
+ *    the message carries, or `nil` for none
+ */
+def read_pairing(data: bytes) {
+  var message = decode(data)
+  var kind = nil
+  for name, field in PAIRING {
+    if message.has(field) {
+      kind = field
+    }
+  }
+  return { status: message.int(2), kind }
+}
+
+/**
+ * The reply to the TV's configuration, naming this remote and the
+ * features it will use.
+ *
+ * @param number features: the feature bits both sides support
+ * @param string model: this remote's name
+ * @returns bytes
+ */
+def configure(features: number, model: string) {
+  var info = Writer()
+      .string(1, model)
+      .string(2, 'Zuri')
+      .int(3, 1)
+      .string(4, '1')
+      .string(5, 'atvremote')
+      .string(6, '1.0.0')
+  return Writer()
+      .message(REMOTE.CONFIGURE, Writer().int(1, features).message(2, info))
+      .to_bytes()
+}
+
+/**
+ * Tells the TV this remote is active.
+ *
+ * @param number features
+ * @returns bytes
+ */
+def set_active(features: number) {
+  return Writer()
+      .message(REMOTE.SET_ACTIVE, Writer().int(1, features))
+      .to_bytes()
+}
+
+/**
+ * The answer to the TV's ping, which keeps the session open.
+ *
+ * @param number value: the value the TV sent
+ * @returns bytes
+ */
+def ping_response(value: number) {
+  return Writer()
+      .message(REMOTE.PING_RESPONSE, Writer().int(1, value))
+      .to_bytes()
+}
+
+/**
+ * A key press.
+ *
+ * @param number code: an Android key code
+ * @param number direction: a `DIRECTION`
+ * @returns bytes
+ */
+def key_inject(code: number, direction: number) {
+  return Writer()
+      .message(REMOTE.KEY_INJECT, Writer().int(1, code).int(2, direction))
+      .to_bytes()
+}
+
+/**
+ * Opens a link on the TV, which starts the app that handles it.
+ *
+ * @param string link: such as `https://www.youtube.com`
+ * @returns bytes
+ */
+def launch_app(link: string) {
+  return Writer()
+      .message(REMOTE.APP_LINK_LAUNCH, Writer().string(1, link))
+      .to_bytes()
+}
+
+/**
+ * Puts text into the text field that has focus on the TV.
+ *
+ * @param number ime_counter: the counter of the TV's input method
+ * @param number field_counter: the counter of the focused field
+ * @param string text: the field's whole new text
+ * @returns bytes
+ */
+def ime_text(ime_counter: number, field_counter: number, text: string) {
+  var edit = Writer()
+      .int(1, 1)
+      .message(
+        2,
+        Writer().int(1, text.length()).int(2, text.length()).string(3, text),
+      )
+  return Writer()
+      .message(
+        REMOTE.IME_BATCH_EDIT,
+        Writer().int(1, ime_counter).int(2, field_counter).message(3, edit),
+      )
+      .to_bytes()
+}

@@ -1,0 +1,194 @@
+/**
+ * @module discovery
+ *
+ * Finding TVs on the local network. A quick search listens for mDNS
+ * and SSDP answers together, and a scan tries the remote ports on every
+ * address of the local subnet, for networks that drop multicast.
+ * Both report each TV as soon as it is known.
+ */
+
+import isolate
+import net
+
+import .mdns
+import .probe
+import .ssdp
+import ..tv.keys { PROTOCOLS }
+
+/**
+ * This machine's IPv4 address on the local network.
+ *
+ * @returns ?string the address, or `nil` when there is no network
+ */
+def local_ipv4() {
+  # Connecting a UDP socket sends nothing, but makes the system pick
+  # the interface it would route through, and so the local address.
+  for target in ['8.8.8.8:53', '192.168.1.1:9', '10.0.0.1:9'] {
+    var address = nil
+    catch {
+      var socket = net.UdpSocket()
+      socket.bind('0.0.0.0:0')
+      socket.connect(target)
+      address = socket.local_address().ip().to_string()
+      socket.close()
+    }
+    if address != nil and
+        address != '0.0.0.0' and
+        !address.starts_with('127.') {
+      return address
+    }
+  }
+  return nil
+}
+
+/**
+ * Every other address in the /24 network around `address`.
+ *
+ * @param string address: an IPv4 address
+ * @returns list of strings
+ */
+def subnet_hosts(address: string) {
+  var parts = address.split('.')
+  if parts.length() != 4 {
+    return []
+  }
+  var prefix = '.'.join(parts[0, 3])
+  var hosts = []
+  iter var i = 1; i < 255; i++ {
+    var host = '${prefix}.${i}'
+    if host != address {
+      hosts.append(host)
+    }
+  }
+  return hosts
+}
+
+def _candidate(candidates: dict, host: string) {
+  if !candidates.contains(host) {
+    candidates[host] = { host, locations: [] }
+  }
+  return candidates[host]
+}
+
+def _listen_mdns(seconds) {
+  return mdns.browse([
+    mdns.SERVICES.ANDROID_TV_REMOTE,
+    mdns.SERVICES.GOOGLE_CAST,
+  ], seconds)
+}
+
+def _listen_ssdp(seconds) {
+  return ssdp.search(nil, seconds)
+}
+
+/**
+ * Searches with mDNS and SSDP, and works out a TV record for each
+ * answer.
+ *
+ * @param function on_found: called with each TV record as it is known
+ * @param ?number seconds: how long to listen, 3 when left out
+ * @returns list of the TV records found
+ */
+def quick_search(on_found: function, seconds: ?number) {
+  var listen = seconds == nil ? 3 : seconds
+
+  # Both listeners wait out their whole time, so they run side by side.
+  var mdns_task = isolate.spawn(_listen_mdns, listen)
+  var ssdp_task = isolate.spawn(_listen_ssdp, listen)
+  var services = []
+  var answers = []
+  catch {
+    services = mdns_task.join()
+  }
+  catch {
+    answers = ssdp_task.join()
+  }
+
+  var candidates = {}
+  for service in services {
+    var candidate = _candidate(candidates, service.host)
+    if service.service == mdns.SERVICES.ANDROID_TV_REMOTE.lower() {
+      candidate['protocol'] = PROTOCOLS.ANDROID_TV
+      candidate['name'] = service.instance
+    } else {
+      # A cast advertisement names the set and its model, which the
+      # remote service does not.
+      var fields = service.txt
+      if fields.get('fn') != nil and candidate.get('name') == nil {
+        candidate['name'] = fields.fn
+      }
+      if fields.get('md') != nil {
+        candidate['model'] = fields.md
+      }
+    }
+  }
+
+  for answer in answers {
+    var candidate = _candidate(candidates, answer.host)
+    if answer.target == 'roku:ecp' {
+      candidate['protocol'] = PROTOCOLS.ROKU
+    } else if !answer.location.is_empty() and
+        !candidate.locations.contains(answer.location) {
+      candidate.locations.append(answer.location)
+    }
+  }
+
+  # A cast-only device, such as a speaker, speaks none of the remote
+  # protocols; resolving it finds that out by its ports.
+  return _resolve_all(candidates.values(), on_found)
+}
+
+def _resolve_all(candidates: list, on_found: function) {
+  var tasks = candidates.map(
+    @(candidate) => isolate.spawn(_resolve_one, candidate),
+  )
+  var found = []
+  for task in tasks {
+    var tv = nil
+    catch {
+      tv = task.join()
+    }
+    if tv != nil {
+      found.append(tv)
+      on_found(tv)
+    }
+  }
+  return found
+}
+
+def _resolve_one(candidate) {
+  return probe.resolve(candidate)
+}
+
+def _identify_one(host) {
+  var protocol = probe.identify(host, 450)
+  return protocol == nil ? nil : { host, protocol }
+}
+
+/**
+ * Tries every address on the local /24 subnet for the remote ports.
+ *
+ * @param function on_found: called with each TV record as it is known
+ * @param ?list skip: addresses already known, which are not tried again
+ * @returns list of the TV records found
+ */
+def scan_subnet(on_found: function, skip: ?list) {
+  var own = local_ipv4()
+  if own == nil {
+    return []
+  }
+  var known = skip == nil ? [] : skip
+  var hosts = subnet_hosts(own).filter(@(host) => !known.contains(host))
+  var tasks = hosts.map(@(host) => isolate.spawn(_identify_one, host))
+  var candidates = []
+  for task in tasks {
+    var hit = nil
+    catch {
+      hit = task.join()
+    }
+    if hit != nil {
+      candidates.append(hit)
+    }
+  }
+  return _resolve_all(candidates, on_found)
+}

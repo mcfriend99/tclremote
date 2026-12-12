@@ -1,0 +1,368 @@
+/**
+ * @module discovery_dialog
+ *
+ * The sheet for finding TVs: it searches as soon as it opens, can scan
+ * every address on the network, and takes an address typed in by hand.
+ */
+
+import zug { * }
+
+import ..tv.device { is_tcl, summary }
+import ..workers
+
+var _muted = TextStyle({ size: 11, color: Color.system('secondary_label') })
+
+/**
+ * Starts the real discovery worker. Tests pass a stand-in that takes
+ * the same `on_message` callback.
+ *
+ * @param function on_message
+ * @returns Worker
+ */
+def start_search(on_message: function) {
+  return Worker(workers.discovery_worker, {
+    on_message,
+    on_error: @(error) {
+      on_message({ event: 'done' })
+    },
+  })
+}
+
+/**
+ * Looks up one typed address in the background.
+ *
+ * @param string host
+ * @returns Promise of a TV record, or `nil`
+ */
+def probe_in_background(host: string) {
+  return run_in_background(workers.probe_address, host)
+}
+
+/**
+ * Lists the TVs found. `on_add` is called with each TV the person adds,
+ * and the dialog closes with `nil`.
+ */
+class DiscoveryDialog < StatefulWidget {
+  /**
+   * @type function
+   */
+  var close
+
+  /**
+   * @type function
+   */
+  var on_add
+
+  /**
+   * Ids of the TVs already saved, shown as added.
+   * @type list
+   */
+  var known = []
+
+  var searcher
+  var prober
+
+  /**
+   * @param function close
+   * @param function on_add
+   * @param list known
+   * @param ?dict options: `searcher` and `prober`, to replace the real
+   *    network search in tests
+   */
+  @new(close: function, on_add: function, known: list, options: ?dict) {
+    var o = options == nil ? {} : options
+    self.close = close
+    self.on_add = on_add
+    self.known = known
+    self.searcher = o.get('searcher', start_search)
+    self.prober = o.get('prober', probe_in_background)
+  }
+
+  create_state() {
+    return DiscoveryDialogState()
+  }
+}
+
+class DiscoveryDialogState < State {
+  var found = []
+  var added = []
+  var searching = false
+  var scanning = false
+  var probing = false
+  var address
+  var message = ''
+  var _worker
+
+  init_state() {
+    self.address = TextController('')
+    self.added = self.widget.known.clone()
+    self.search(false)
+  }
+
+  dispose() {
+    if self._worker != nil {
+      self._worker.close()
+    }
+    self.address.dispose()
+  }
+
+  search(scan: bool) {
+    if self._worker != nil {
+      self._worker.close()
+    }
+    self.searching = true
+    self.scanning = false
+    self.message = ''
+    self._worker = self.widget.searcher(@(event) {
+      if !self.mounted() {
+        return
+      }
+      self.set_state(@{
+        using event.event {
+          when 'found' {
+            self.remember(event.tv)
+          }
+          when 'scanning' {
+            self.scanning = true
+          }
+          when 'notice' {
+            self.message = event.message
+          }
+          when 'done' {
+            self.searching = false
+            self.scanning = false
+          }
+        }
+      })
+    })
+    self._worker.send({ scan })
+  }
+
+  remember(tv: dict) {
+    for existing in self.found {
+      if existing.id == tv.id or existing.host == tv.host {
+        return
+      }
+    }
+    self.found.append(tv)
+
+    # TCL's own sets go first, as they are what this remote is for.
+    var tcl = self.found.filter(@(entry) => is_tcl(entry))
+    var others = self.found.filter(@(entry) => !is_tcl(entry))
+    self.found = tcl + others
+  }
+
+  add(tv: dict) {
+    self.widget.on_add(tv)
+    self.set_state(@{
+      self.added.append(tv.id)
+    })
+  }
+
+  probe() {
+    var host = self.address.text().trim()
+    if host.is_empty() {
+      return
+    }
+    if host.match('/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/') == false {
+      self.set_state(@{
+        self.message = 'Type the TV’s IP address, such as 192.168.1.20.'
+      })
+      return
+    }
+    self.set_state(@{
+      self.probing = true
+      self.message = ''
+    })
+    self.widget
+        .prober(host)
+        .then(@(tv) {
+          if !self.mounted() {
+            return
+          }
+          self.set_state(@{
+            self.probing = false
+            if tv == nil {
+              self.message = 'No TV this remote can control answered at ${host}.'
+            } else {
+              self.remember(tv)
+              self.address.clear()
+            }
+          })
+        })
+        .catch_error(@(error) {
+          if self.mounted() {
+            self.set_state(@{
+              self.probing = false
+              self.message = error.message
+            })
+          }
+        })
+  }
+
+  row(tv: dict) {
+    var added = self.added.contains(tv.id)
+    return Box({
+      padding: EdgeInsets.symmetric({ horizontal: 10, vertical: 8 }),
+      radius: 8,
+      color: Color.gray(0.5, 0.08),
+      child: Row(
+        [
+          Icon('tv', {
+            size: 22,
+            color: is_tcl(tv)
+                ? Color.system('accent')
+                : Color.system('secondary_label'),
+          }),
+          Expanded(
+            Column(
+              [
+                Text(tv.name, {
+                  style: TextStyle({ weight: FontWeight.SEMIBOLD }),
+                  max_lines: 1,
+                  overflow: TextOverflow.ELLIPSIS,
+                }),
+                Text(summary(tv), {
+                  style: _muted,
+                  max_lines: 1,
+                  overflow: TextOverflow.ELLIPSIS,
+                }),
+              ],
+              { spacing: 2, align_items: AlignItems.START },
+            ),
+          ),
+          Button(added ? 'Added' : 'Add', {
+            on_pressed: added
+                ? nil
+                : @{
+                    self.add(tv)
+                  },
+            accessibility_identifier: 'add-${tv.host}',
+          }),
+        ],
+        { spacing: 10 },
+      ),
+    })
+  }
+
+  build(context) {
+    var status = nil
+    if self.searching {
+      status = Row(
+        [
+          Spinner({ size: ControlSize.SMALL }),
+          Text(
+            self.scanning
+                ? 'Trying every address on the network…'
+                : 'Looking for TVs…',
+            { style: _muted },
+          ),
+        ],
+        { spacing: 8 },
+      )
+    } else {
+      var count = self.found.length()
+      status = Text(
+        count == 0
+            ? 'No TVs found. Make sure the TV is on and on the same network as this Mac.'
+            : count == 1
+            ? 'Found 1 TV.'
+            : 'Found ${count} TVs.',
+        { style: _muted },
+      )
+    }
+
+    var list = self.found.is_empty()
+        ? Box({ height: 60 })
+        : Box({
+            height: 220,
+            child: ListView(self.found.map(@(tv) => self.row(tv)), {
+              spacing: 6,
+            }),
+          })
+
+    var manual = Row(
+      [
+        Expanded(
+          TextField({
+            controller: self.address,
+            placeholder: 'IP address, such as 192.168.1.20',
+            on_submitted: @(text) {
+              self.probe()
+            },
+            accessibility_identifier: 'address',
+          }),
+        ),
+        self.probing
+            ? Spinner({ size: ControlSize.SMALL })
+            : Button('Check', {
+                on_pressed: @{
+                  self.probe()
+                },
+              }),
+      ],
+      { spacing: 6 },
+    )
+
+    var actions = Row(
+      [
+        Button('Search Again', {
+          on_pressed: self.searching
+              ? nil
+              : @{
+                  self.set_state(@{
+                    self.search(false)
+                  })
+                },
+        }),
+        Button('Scan Whole Network', {
+          on_pressed: self.searching
+              ? nil
+              : @{
+                  self.set_state(@{
+                    self.search(true)
+                  })
+                },
+        }),
+        Spacer(),
+        Button('Done', {
+          role: ButtonRole.PRIMARY,
+          on_pressed: @{
+            self.widget.close(nil)
+          },
+        }),
+      ],
+      { spacing: 8 },
+    )
+
+    var children = [
+      Text('Find TVs', {
+        style: TextStyle({ size: 15, weight: FontWeight.SEMIBOLD }),
+      }),
+      Text(
+        'Google TV and Android TV, Roku TV, and earlier TCL smart TVs on this network appear here.',
+        { style: _muted },
+      ),
+      status,
+      list,
+      Text('Not listed? Type its address, from the TV’s network settings:', {
+        style: _muted,
+      }),
+      manual,
+    ]
+    if !self.message.is_empty() {
+      children.append(
+        Text(self.message, {
+          style: TextStyle({ color: Color.system('orange') }),
+        }),
+      )
+    }
+    children.append(actions)
+
+    return Box({
+      width: 480,
+      padding: EdgeInsets.all(20),
+      child: Column(children, { spacing: 10, align_items: AlignItems.STRETCH }),
+    })
+  }
+}

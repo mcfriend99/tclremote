@@ -1,0 +1,155 @@
+/**
+ * @module classic
+ *
+ * TCL smart TVs from before Android TV and Roku TV, and some Thomson
+ * sets built on the same platform. They take key presses as small XML
+ * documents over a TCP connection to port 4123, the protocol TCL's own
+ * nScreen app used, and send nothing back.
+ */
+
+import net
+import os
+
+/**
+ * The port these TVs listen on.
+ *
+ * @type number
+ */
+var PORT = 4123
+
+/**
+ * Raised when the TV cannot be reached.
+ */
+class ClassicError < Error {}
+
+/**
+ * The XML for one key press.
+ *
+ * @param string code: a TCL key code, such as `TR_KEY_POWER`
+ * @returns string
+ */
+def key_message(code: string) {
+  if code.match('/^TR_KEY_[A-Z0-9_]+$/') == false {
+    raise ValueError('"${code}" is not a TCL key code')
+  }
+  return '<?xml version="1.0" encoding="utf-8"?>' +
+      '<root><action name="setKey" eventAction="TR_DOWN" keyCode="${code}" /></root>'
+}
+
+/**
+ * A TV at one address. The connection is opened on the first key and
+ * kept for the next ones, and opened again when the TV has dropped it.
+ */
+class ClassicTv {
+  var _host = ''
+  var _port = 4123
+  var _socket
+
+  /**
+   * @param string host
+   * @param ?number port: `PORT` when left out
+   */
+  @new(host: string, port: ?number) {
+    self._host = host
+    self._port = port == nil ? PORT : port
+  }
+
+  _open() {
+    var socket = net.TcpStream()
+    catch {
+      socket.connect('${self._host}:${self._port}', 2500)
+    } as error {
+      raise ClassicError('cannot reach the TV: ${error.message}')
+    }
+    socket.set_write_timeout(2500)
+    socket.set_nodelay(true)
+    socket.set_non_blocking(true)
+    self._socket = socket
+  }
+
+  /**
+   * Opens the connection, to check the TV is there.
+   *
+   * @throws ClassicError When the TV cannot be reached
+   */
+  connect() {
+    self.close()
+    self._open()
+  }
+
+  /**
+   * Whether the TV still holds the connection open. Reading also
+   * throws away anything the TV sent, so nothing piles up unread.
+   *
+   * @returns bool
+   */
+  is_connected() {
+    if self._socket == nil {
+      return false
+    }
+    var alive = true
+    catch {
+      var data = self._socket.try_read(1024)
+      if data != nil and data.length() == 0 {
+        alive = false
+      }
+    } as error {
+      alive = false
+    }
+    if !alive {
+      self.close()
+    }
+    return alive
+  }
+
+  _write(text: string) {
+    var data = text.to_bytes()
+    var offset = 0
+    var tries = 0
+    while offset < data.length() {
+      var written = self._socket.try_write(data, offset)
+      offset += written
+      if written == 0 {
+        tries++
+        if tries > 200 {
+          raise ClassicError('the TV stopped accepting data')
+        }
+        os.sleep(0.005)
+      }
+    }
+  }
+
+  /**
+   * Presses a key.
+   *
+   * @param string code: a TCL key code, such as `TR_KEY_VOL_UP`
+   * @throws ClassicError When the TV cannot be reached
+   */
+  press(code: string) {
+    var message = key_message(code)
+    if !self.is_connected() {
+      self._open()
+    }
+    catch {
+      self._write(message)
+    } as error {
+      # The TV drops idle connections, which shows only on the next
+      # write, so one fresh connection is worth a second try.
+      self.close()
+      self._open()
+      self._write(message)
+    }
+  }
+
+  /**
+   * Closes the connection.
+   */
+  close() {
+    if self._socket != nil {
+      catch {
+        self._socket.close()
+      }
+      self._socket = nil
+    }
+  }
+}

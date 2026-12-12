@@ -1,0 +1,229 @@
+# The encodings, the key catalogue, TV records and what is saved
+# between runs.
+
+import os
+import test { * }
+
+import ..app.storage
+import ..app.support.der
+import ..app.support.encoding {
+  civil_time,
+  from_hex,
+  is_hex,
+  to_hex,
+  unsigned_bytes,
+}
+import ..app.support.protobuf as pb
+import ..app.tv.device { is_tcl, make_tv, merge_tv, summary }
+import ..app.tv.keys { PROTOCOLS, all_keys, key }
+
+describe('hexadecimal', @{
+  it('goes both ways', @{
+    expect(to_hex(bytes([0, 15, 255]))).to_be('000fff')
+    expect(from_hex('000FfF')).to_equal(bytes([0, 15, 255]))
+    expect(is_hex('a1B2')).to_be_true()
+    expect(is_hex('xyz')).to_be_false()
+  })
+
+  it('refuses text that is not hexadecimal', @{
+    expect(@{
+      from_hex('abc')
+    }).to_raise()
+    expect(@{
+      from_hex('zz')
+    }).to_raise()
+  })
+})
+
+describe('dates', @{
+  it('turns Unix time into the calendar', @{
+    expect(
+      civil_time(0),
+    ).to_equal({ year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0 })
+    expect(civil_time(951825599)).to_equal({
+      year: 2000,
+      month: 2,
+      day: 29,
+      hour: 11,
+      minute: 59,
+      second: 59,
+    })
+  })
+})
+
+describe('DER', @{
+  it('encodes what a certificate needs', @{
+    expect(to_hex(der.oid('2.5.4.3'))).to_be('0603550403')
+    expect(to_hex(der.integer(0))).to_be('020100')
+    expect(to_hex(der.integer(128))).to_be('02020080')
+    expect(to_hex(der.integer(bytes([0, 0, 1])))).to_be('020101')
+    expect(to_hex(der.time_value(0))).to_be('170d3730303130313030303030305a')
+  })
+
+  it('reads back what it writes', @{
+    var value = der.sequence([
+      der.integer(5),
+      der.utf8_string('TV'),
+      der.null(),
+    ])
+    var parts = der.read(value).children()
+    expect(parts.map(@(node) => node.tag)).to_equal([0x02, 0x0c, 0x05])
+    expect(parts[1].content.to_string()).to_be('TV')
+  })
+
+  it('handles long lengths', @{
+    var long = der.octet_string(bytes(300))
+    expect(to_hex(long[0, 4])).to_be('0482012c')
+    expect(der.read(long).content.length()).to_be(300)
+  })
+
+  it('refuses a value that runs past its data', @{
+    expect(@{
+      der.read(bytes([0x30, 0x05, 0x02]))
+    }).to_raise_instance_of(der.DerError)
+  })
+})
+
+describe('protobuf', @{
+  it('round-trips varints', @{
+    for value in [
+      0,
+      1,
+      127,
+      128,
+      300,
+      16384,
+      2 ** 31,
+      2 ** 40 + 3,
+      -1,
+      -2147483648,
+    ] {
+      expect(pb.read_varint(pb.varint(value), 0).value).to_be(value)
+    }
+  })
+
+  it('writes the bytes the protocol expects', @{
+    var message = pb.Writer()
+        .int(1, 2)
+        .int(2, 200)
+        .message(10, pb.Writer().string(1, 'a'))
+    expect(to_hex(message.to_bytes())).to_be('080210c80152030a0161')
+  })
+
+  it('reads repeated, nested and missing fields', @{
+    var data = pb.Writer()
+        .int(3, 1)
+        .int(3, 2)
+        .message(4, pb.Writer().bool(1, true))
+        .to_bytes()
+    var message = pb.decode(data)
+    expect(message.all(3)).to_equal([1, 2])
+    expect(message.int(3)).to_be(2)
+    expect(message.message(4).bool(1)).to_be_true()
+    expect(message.string(9)).to_be('')
+    expect(message.int(9)).to_be(0)
+  })
+
+  it('keeps a partial frame for later', @{
+    var data = pb.frame(bytes([8, 1]))
+    data.extend(bytes([5, 8]))
+    var parts = pb.unframe(data)
+    expect(parts.messages)
+        .to_equal([
+          bytes([8, 1]),
+        ])
+    expect(parts.rest).to_equal(bytes([5, 8]))
+  })
+})
+
+describe('the keys', @{
+  it('gives each protocol its own code', @{
+    expect(key('VOLUME_UP').code(PROTOCOLS.ANDROID_TV)).to_be(24)
+    expect(key('VOLUME_UP').code(PROTOCOLS.ROKU)).to_be('VolumeUp')
+    expect(key('VOLUME_UP').code(PROTOCOLS.CLASSIC)).to_be('TR_KEY_VOL_UP')
+    expect(key('DIGIT_0').code(PROTOCOLS.ANDROID_TV)).to_be(7)
+    expect(key('DIGIT_9').code(PROTOCOLS.CLASSIC)).to_be('TR_KEY_9')
+  })
+
+  it('leaves out buttons a kind of TV does not have', @{
+    expect(key('EXIT').supports(PROTOCOLS.ROKU)).to_be_false()
+    expect(key('ASSISTANT').supports(PROTOCOLS.ANDROID_TV)).to_be_true()
+  })
+
+  it('names every button once', @{
+    expect(all_keys().map(@(entry) => entry.id)).to_have_unique_items()
+    expect(key('NOPE')).to_be_nil()
+  })
+})
+
+describe('TV records', @{
+  it('fall back to the address for a name', @{
+    var tv = make_tv(PROTOCOLS.CLASSIC, '10.0.0.5')
+    expect(tv.name).to_be('10.0.0.5')
+    expect(tv.id).to_be('classic@10.0.0.5')
+    expect(is_tcl(tv)).to_be_true()
+  })
+
+  it('describe the TV under its name', @{
+    var tv = make_tv(PROTOCOLS.ANDROID_TV, '10.0.0.6', {
+      name: 'Den',
+      vendor: 'TCL',
+      model: '65C845',
+    })
+    expect(summary(tv)).to_be('TCL 65C845 · Google TV / Android TV · 10.0.0.6')
+    expect(is_tcl(tv)).to_be_true()
+    expect(is_tcl(make_tv(PROTOCOLS.ROKU, '10.0.0.7', { vendor: 'Hisense' })))
+        .to_be_false()
+  })
+
+  it('keep what only the saved record knows when merged', @{
+    var saved = make_tv(PROTOCOLS.ANDROID_TV, '10.0.0.6', { name: 'Den' })
+    saved['paired'] = true
+    var found = make_tv(PROTOCOLS.ANDROID_TV, '10.0.0.9', { model: 'C845' })
+    var merged = merge_tv(saved, found)
+    expect(merged.host).to_be('10.0.0.9')
+    expect(merged.name).to_be('Den')
+    expect(merged.model).to_be('C845')
+    expect(merged.paired).to_be_true()
+  })
+})
+
+describe('storage', @{
+  before_each(@{
+    var home = os.join_paths(os.cwd(), 'tmp', 'storage-test')
+    if os.dir_exists(home) {
+      os.remove_dir(home, true)
+    }
+    os.set_env('TCL_REMOTE_HOME', home)
+  })
+
+  it('starts empty', @{
+    expect(storage.load_state()).to_equal({ tvs: [], current: nil })
+    expect(storage.load_identity()).to_be_nil()
+  })
+
+  it('keeps TVs and the one in use', @{
+    var tv = make_tv(PROTOCOLS.ROKU, '10.0.0.7')
+    storage.save_state([tv], tv.id)
+    expect(storage.load_state())
+        .to_equal({
+          tvs: [tv],
+          current: tv.id,
+        })
+  })
+
+  it('keeps the certificate private to this user', @{
+    storage.save_identity({ certificate: 'c', key: 'k' })
+    expect(storage.load_identity()).to_equal({ certificate: 'c', key: 'k' })
+    var mode = os.stat(os.join_paths(storage.data_dir(), 'identity.json')).mode
+    expect(mode & 0c777).to_be(0c600)
+  })
+
+  it('shrugs off a damaged file', @{
+    file(
+      os.join_paths(storage.data_dir(), 'state.json'),
+      'w',
+    ).write('{ not json')
+    expect(storage.load_state()).to_equal({ tvs: [], current: nil })
+  })
+})

@@ -1,0 +1,114 @@
+/**
+ * @module workers
+ *
+ * The functions that run off the interface thread. Each is a top-level
+ * function, as an isolate needs, and talks to the interface only
+ * through its channels.
+ */
+
+import os
+
+import .discovery
+import .discovery.probe
+import .session { controller_for }
+
+/**
+ * Controls one TV until its inbox closes.
+ *
+ * The first message is the setup, `{ tv, identity, client_name }`.
+ * Every message after it is a command, and every event goes out on
+ * `outbox`. See the `session` module for both.
+ *
+ * @param Channel inbox
+ * @param Channel outbox
+ */
+def session_worker(inbox, outbox) {
+  var setup = inbox.recv()
+  if setup == nil {
+    return
+  }
+  var emit = @(event) {
+    outbox.send(event)
+  }
+
+  var controller = nil
+  catch {
+    controller = controller_for(setup, emit)
+    controller.start()
+  } as error {
+    emit({ event: 'status', status: 'offline', message: error.message })
+    if controller == nil {
+      return
+    }
+  }
+
+  while true {
+    var command = inbox.try_recv()
+    if command == nil {
+      if inbox.is_closed() {
+        break
+      }
+      catch {
+        controller.tick()
+      } as error {
+        emit({ event: 'notice', message: error.message })
+      }
+      os.sleep(0.02)
+      continue
+    }
+    catch {
+      controller.handle(command)
+    } as error {
+      emit({ event: 'notice', message: error.message })
+    }
+  }
+
+  catch {
+    controller.stop()
+  }
+}
+
+/**
+ * Looks for TVs and reports each one as `{ event: 'found', tv }`, then
+ * `{ event: 'done' }`.
+ *
+ * The first message says how hard to look: `{ scan: true }` also tries
+ * every address on the local subnet after the quick search.
+ *
+ * @param Channel inbox
+ * @param Channel outbox
+ */
+def discovery_worker(inbox, outbox) {
+  var request = inbox.recv()
+  if request == nil {
+    return
+  }
+  var seen = []
+  var report = @(tv) {
+    if !seen.contains(tv.host) {
+      seen.append(tv.host)
+      outbox.send({ event: 'found', tv })
+    }
+  }
+  catch {
+    discovery.quick_search(report, 3)
+    if request.get('scan') == true {
+      outbox.send({ event: 'scanning' })
+      discovery.scan_subnet(report, seen.clone())
+    }
+  } as error {
+    outbox.send({ event: 'notice', message: error.message })
+  }
+  outbox.send({ event: 'done' })
+}
+
+/**
+ * Works out what TV, if any, is at an address the person typed.
+ *
+ * @param string host
+ * @returns ?dict a TV record, or `nil` when nothing there can be
+ *    controlled
+ */
+def probe_address(host: string) {
+  return probe.resolve({ host: host.trim() })
+}

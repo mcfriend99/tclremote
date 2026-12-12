@@ -1,0 +1,115 @@
+/**
+ * @module device
+ *
+ * A TV as the app remembers it. TVs are plain dictionaries, so they
+ * travel between the interface and the background workers unchanged
+ * and save straight to JSON:
+ *
+ * | Key | Holds |
+ * | - | - |
+ * | `id` | what tells this TV apart, stable across address changes where the protocol allows |
+ * | `name` | the TV's own name, or the address |
+ * | `host` | its IP address |
+ * | `protocol` | one of `keys.PROTOCOLS` |
+ * | `model` | the model, when known |
+ * | `vendor` | the maker, when known |
+ * | `paired` | for Android TV, whether pairing finished |
+ */
+
+import .keys { PROTOCOLS }
+
+var _PROTOCOL_NAMES = {
+  androidtv: 'Google TV / Android TV',
+  roku: 'Roku TV',
+  classic: 'TCL Smart TV',
+}
+
+/**
+ * Makes a TV record.
+ *
+ * @param string protocol: one of `keys.PROTOCOLS`
+ * @param string host
+ * @param ?dict details: any of `id`, `name`, `model`, `vendor`
+ * @returns dict
+ */
+def make_tv(protocol: string, host: string, details: ?dict) {
+  var extra = details == nil ? {} : details
+  var name = extra.get('name') or ''
+  return {
+    id: extra.get('id') or '${protocol}@${host}',
+    name: name.is_empty() ? host : name,
+    host,
+    protocol,
+    model: extra.get('model') or '',
+    vendor: extra.get('vendor') or '',
+    paired: false,
+  }
+}
+
+/**
+ * What kind of TV the protocol stands for, in words.
+ *
+ * @param string protocol
+ * @returns string
+ */
+def protocol_name(protocol: string) {
+  return _PROTOCOL_NAMES.get(protocol, protocol)
+}
+
+/**
+ * Whether the TV says it is made by TCL, or speaks the protocol only
+ * TCL's own sets use.
+ *
+ * @param dict tv
+ * @returns bool
+ */
+def is_tcl(tv: dict) {
+  if tv.protocol == PROTOCOLS.CLASSIC {
+    return true
+  }
+  var text = '${tv.get("vendor", "")} ${tv.get("name", "")} ${tv.get("model", "")}'
+      .lower()
+  return text.contains('tcl') or text.contains('thomson')
+}
+
+/**
+ * A line describing the TV under its name: the maker and model where
+ * known, then the kind of TV and its address.
+ *
+ * @param dict tv
+ * @returns string
+ */
+def summary(tv: dict) {
+  var parts = []
+  var vendor = tv.get('vendor', '')
+  var model = tv.get('model', '')
+  if !vendor.is_empty() and !model.lower().contains(vendor.lower()) {
+    parts.append(vendor)
+  }
+  if !model.is_empty() {
+    parts.append(model)
+  }
+  var made = ' '.join(parts)
+  var kind = '${protocol_name(tv.protocol)} · ${tv.host}'
+  return made.is_empty() ? kind : '${made} · ${kind}'
+}
+
+/**
+ * Brings a saved TV up to date with what discovery found, keeping what
+ * only the saved record knows, such as whether it is paired.
+ *
+ * @param dict saved
+ * @param dict found
+ * @returns dict a new record
+ */
+def merge_tv(saved: dict, found: dict) {
+  var merged = saved.clone()
+  merged['host'] = found.host
+  for field in ['name', 'model', 'vendor'] {
+    var value = found.get(field, '')
+    if !value.is_empty() and value != found.host {
+      merged[field] = value
+    }
+  }
+  return merged
+}

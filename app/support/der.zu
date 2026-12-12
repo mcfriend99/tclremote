@@ -1,0 +1,426 @@
+/**
+ * @module der
+ *
+ * Just enough ASN.1 DER to write a self-signed X.509 certificate and to
+ * read the RSA public key out of one. Values are built bottom up as
+ * bytes, so a structure is a call that wraps the encodings of its
+ * parts.
+ */
+
+import base64
+
+import .encoding { civil_time, strip_leading_zeros, unsigned_bytes }
+
+/**
+ * Raised when bytes that should be DER are not.
+ */
+class DerError < Error {}
+
+/**
+ * Tag numbers of the universal types used here.
+ *
+ * @type dict
+ */
+var TAGS = {
+  BOOLEAN: 0x01,
+  INTEGER: 0x02,
+  BIT_STRING: 0x03,
+  OCTET_STRING: 0x04,
+  NULL: 0x05,
+  OID: 0x06,
+  UTF8_STRING: 0x0c,
+  IA5_STRING: 0x16,
+  UTC_TIME: 0x17,
+  GENERALIZED_TIME: 0x18,
+  SEQUENCE: 0x30,
+  SET: 0x31,
+}
+
+/**
+ * The object identifier of an RSA public key.
+ *
+ * @type string
+ */
+var RSA_ENCRYPTION = '1.2.840.113549.1.1.1'
+
+/**
+ * The object identifier of an RSA signature over SHA-256.
+ *
+ * @type string
+ */
+var SHA256_WITH_RSA = '1.2.840.113549.1.1.11'
+
+def _length(count: number) {
+  if count < 128 {
+    return bytes([count])
+  }
+  var digits = unsigned_bytes(count)
+  var out = bytes([0x80 + digits.length()])
+  out.extend(digits)
+  return out
+}
+
+/**
+ * Encodes one value from its tag and its already encoded content.
+ *
+ * @param number tag
+ * @param bytes content
+ * @returns bytes
+ */
+def tlv(tag: number, content: bytes) {
+  var out = bytes([tag])
+  out.extend(_length(content.length()))
+  out.extend(content)
+  return out
+}
+
+def _concat(items: list) {
+  var content = bytes(0)
+  for item in items {
+    content.extend(item)
+  }
+  return content
+}
+
+/**
+ * A SEQUENCE of encoded values, in order.
+ *
+ * @param list items: encoded values
+ * @returns bytes
+ */
+def sequence(items: list) {
+  return tlv(TAGS.SEQUENCE, _concat(items))
+}
+
+/**
+ * A SET of encoded values. DER wants a set sorted, which the caller
+ * does by passing one value, the only way it is used here.
+ *
+ * @param list items: encoded values
+ * @returns bytes
+ */
+def set_of(items: list) {
+  return tlv(TAGS.SET, _concat(items))
+}
+
+/**
+ * A non-negative INTEGER, from a number or from big-endian bytes.
+ *
+ * @param number|bytes value
+ * @returns bytes
+ */
+def integer(value: number|bytes) {
+  var magnitude = is_bytes(value)
+      ? strip_leading_zeros(value)
+      : unsigned_bytes(value)
+
+  # INTEGER is two's complement, so a leading byte with its top bit set
+  # would read as negative without a zero in front of it.
+  if magnitude[0] >= 0x80 {
+    var padded = bytes([0])
+    padded.extend(magnitude)
+    magnitude = padded
+  }
+  return tlv(TAGS.INTEGER, magnitude)
+}
+
+/**
+ * A BOOLEAN.
+ *
+ * @param bool value
+ * @returns bytes
+ */
+def boolean(value: bool) {
+  return tlv(TAGS.BOOLEAN, bytes([value ? 0xff : 0]))
+}
+
+/**
+ * NULL, as algorithm identifiers carry for their parameters.
+ *
+ * @returns bytes
+ */
+def null() {
+  return bytes([TAGS.NULL, 0])
+}
+
+/**
+ * An OBJECT IDENTIFIER from its dotted form, such as `2.5.4.3`.
+ *
+ * @param string dotted
+ * @returns bytes
+ */
+def oid(dotted: string) {
+  var arcs = dotted.split('.').map(@(arc) => arc.to_number())
+  if arcs.length() < 2 {
+    raise DerError('an object identifier needs at least two arcs')
+  }
+  var content = bytes([arcs[0] * 40 + arcs[1]])
+  iter var i = 2; i < arcs.length(); i++ {
+    var arc = arcs[i]
+    var groups = [arc % 128]
+    arc = (arc / 128).floor()
+    while arc > 0 {
+      groups.append(arc % 128 + 0x80)
+      arc = (arc / 128).floor()
+    }
+    content.extend(bytes(groups.reverse()))
+  }
+  return tlv(TAGS.OID, content)
+}
+
+/**
+ * A BIT STRING holding whole bytes.
+ *
+ * @param bytes content
+ * @returns bytes
+ */
+def bit_string(content: bytes) {
+  # The first content byte counts the unused bits at the end, and whole
+  # bytes leave none.
+  var body = bytes([0])
+  body.extend(content)
+  return tlv(TAGS.BIT_STRING, body)
+}
+
+/**
+ * An OCTET STRING.
+ *
+ * @param bytes content
+ * @returns bytes
+ */
+def octet_string(content: bytes) {
+  return tlv(TAGS.OCTET_STRING, content)
+}
+
+/**
+ * A UTF8String.
+ *
+ * @param string text
+ * @returns bytes
+ */
+def utf8_string(text: string) {
+  return tlv(TAGS.UTF8_STRING, text.to_bytes())
+}
+
+def _two(value: number) {
+  return '${value}'.lpad(2, '0')
+}
+
+/**
+ * A time as X.509 wants it: UTCTime up to 2049 and GeneralizedTime
+ * from 2050, both in whole seconds of UTC.
+ *
+ * @param number seconds: Unix time
+ * @returns bytes
+ */
+def time_value(seconds: number) {
+  var t = civil_time(seconds)
+  var clock = _two(t.month) +
+      _two(t.day) +
+      _two(t.hour) +
+      _two(t.minute) +
+      _two(t.second) +
+      'Z'
+  if t.year < 2050 {
+    return tlv(TAGS.UTC_TIME, (_two(t.year % 100) + clock).to_bytes())
+  }
+  return tlv(TAGS.GENERALIZED_TIME, ('${t.year}' + clock).to_bytes())
+}
+
+/**
+ * An explicitly tagged, context-specific value: `[number] EXPLICIT`.
+ *
+ * @param number number: the context tag, below 31
+ * @param bytes content: the encoded value inside
+ * @returns bytes
+ */
+def explicit(number: number, content: bytes) {
+  return tlv(0xa0 + number, content)
+}
+
+/**
+ * An implicitly tagged, context-specific primitive: `[number] IMPLICIT`,
+ * as a subject alternative name's DNS name is written.
+ *
+ * @param number number: the context tag, below 31
+ * @param bytes content: the raw content, without its own tag
+ * @returns bytes
+ */
+def implicit(number: number, content: bytes) {
+  return tlv(0x80 + number, content)
+}
+
+/**
+ * One decoded value: its tag and where its content sits.
+ */
+class Node {
+  /**
+   * The identifier byte, such as `0x30` for a SEQUENCE.
+   * @type number
+   */
+  var tag = 0
+
+  /**
+   * The content bytes, without the tag and length.
+   * @type bytes
+   */
+  var content
+
+  /**
+   * The offset just past this value in the bytes it was read from.
+   * @type number
+   */
+  var end = 0
+
+  @new(tag: number, content: bytes, end: number) {
+    self.tag = tag
+    self.content = content
+    self.end = end
+  }
+
+  /**
+   * The values inside a constructed value, such as a SEQUENCE.
+   *
+   * @returns list of `Node`
+   */
+  children() {
+    var nodes = []
+    var offset = 0
+    while offset < self.content.length() {
+      var node = read(self.content, offset)
+      nodes.append(node)
+      offset = node.end
+    }
+    return nodes
+  }
+}
+
+/**
+ * Reads the value that starts at `offset`.
+ *
+ * @param bytes data
+ * @param ?number offset: where the value starts, 0 when left out
+ * @returns Node
+ * @throws DerError When the value is cut short or uses a form DER
+ *    does not allow
+ */
+def read(data: bytes, offset: ?number) {
+  var at = offset == nil ? 0 : offset
+  if at + 2 > data.length() {
+    raise DerError('value is cut short')
+  }
+  var tag = data[at]
+  if (tag & 0x1f) == 0x1f {
+    raise DerError('multi-byte tags are not supported')
+  }
+  var first = data[at + 1]
+  var header = 2
+  var length = first
+  if first >= 0x80 {
+    var count = first - 0x80
+    if count == 0 or count > 4 {
+      raise DerError('unsupported length form')
+    }
+    if at + 2 + count > data.length() {
+      raise DerError('length is cut short')
+    }
+    length = 0
+    iter var i = 0; i < count; i++ {
+      length = length * 256 + data[at + 2 + i]
+    }
+    header += count
+  }
+  var start = at + header
+  if start + length > data.length() {
+    raise DerError('content runs past the end of the data')
+  }
+  return Node(tag, data[start, start + length], start + length)
+}
+
+/**
+ * Reads the modulus and exponent of an RSA public key from a
+ * SubjectPublicKeyInfo, as found in a certificate or a public key PEM.
+ *
+ * @param Node info: the SubjectPublicKeyInfo SEQUENCE
+ * @returns dict `{ modulus, exponent }`, both big-endian bytes without
+ *    leading zeros
+ * @throws DerError When the key is not RSA
+ */
+def rsa_public_key(info: Node) {
+  var parts = info.children()
+  if parts.length() < 2 or parts[1].tag != TAGS.BIT_STRING {
+    raise DerError('not a SubjectPublicKeyInfo')
+  }
+  var algorithm = parts[0].children()
+  if algorithm.is_empty() or
+      algorithm[0].content != read(oid(RSA_ENCRYPTION)).content {
+    raise DerError('the key is not an RSA key')
+  }
+  var bits = parts[1].content
+  var key = read(bits[1, bits.length()]).children()
+  if key.length() < 2 {
+    raise DerError('malformed RSA public key')
+  }
+  return {
+    modulus: strip_leading_zeros(key[0].content),
+    exponent: strip_leading_zeros(key[1].content),
+  }
+}
+
+/**
+ * Reads the RSA public key out of a DER certificate.
+ *
+ * @param bytes certificate
+ * @returns dict `{ modulus, exponent }` as `rsa_public_key()` gives
+ * @throws DerError When the certificate is malformed or its key is not
+ *    RSA
+ */
+def certificate_public_key(certificate: bytes) {
+  var fields = read(certificate).children()
+  if fields.is_empty() {
+    raise DerError('empty certificate')
+  }
+  var tbs = fields[0].children()
+
+  # The version is optional and comes first when present, as [0].
+  var index = tbs[0].tag == 0xa0 ? 1 : 0
+
+  # Serial, signature algorithm, issuer, validity and subject come
+  # before the key.
+  index += 5
+  if index >= tbs.length() {
+    raise DerError('certificate has no public key')
+  }
+  return rsa_public_key(tbs[index])
+}
+
+/**
+ * The DER inside a PEM block, whatever its label.
+ *
+ * @param string pem
+ * @returns bytes
+ */
+def pem_body(pem: string) {
+  var lines = pem.trim().split('\n').map(@(line) => line.trim())
+  var body = ''.join(
+    lines.filter(@(line) => !line.is_empty() and !line.starts_with('-----')),
+  )
+  return base64.decode(body)
+}
+
+/**
+ * Wraps DER as a PEM block.
+ *
+ * @param string label: such as `CERTIFICATE`
+ * @param bytes body
+ * @returns string
+ */
+def to_pem(label: string, body: bytes) {
+  var text = base64.encode(body)
+  var lines = ['-----BEGIN ${label}-----']
+  iter var i = 0; i < text.length(); i += 64 {
+    lines.append(text[i, (i + 64).min(text.length())])
+  }
+  lines.append('-----END ${label}-----')
+  return '\n'.join(lines) + '\n'
+}

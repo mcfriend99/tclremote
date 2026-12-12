@@ -1,0 +1,119 @@
+/**
+ * @module ssdp
+ *
+ * Simple Service Discovery: a search multicast to the local network,
+ * answered by each device that offers what was asked for. Roku TVs
+ * answer for `roku:ecp`, Google TV sets for DIAL, and most smart TVs
+ * for the DLNA media renderer.
+ */
+
+import net
+
+var _GROUP = '239.255.255.250:1900'
+
+/**
+ * What to search for, by default.
+ *
+ * @type list
+ */
+var TARGETS = [
+  'roku:ecp',
+  'urn:dial-multiscreen-org:service:dial:1',
+  'urn:schemas-upnp-org:device:MediaRenderer:1',
+]
+
+def _search_message(target: string) {
+  return 'M-SEARCH * HTTP/1.1\r\n' +
+      'HOST: 239.255.255.250:1900\r\n' +
+      'MAN: "ssdp:discover"\r\n' +
+      'MX: 2\r\n' +
+      'ST: ${target}\r\n' +
+      '\r\n'
+}
+
+/**
+ * Reads the headers of an SSDP answer.
+ *
+ * @param string text
+ * @returns ?dict the headers, names in lowercase, or `nil` when the text
+ *    is not a successful answer
+ */
+def parse_response(text: string) {
+  var lines = text.split('\n').map(@(line) => line.trim())
+  if lines.is_empty() or !lines[0].upper().starts_with('HTTP/1.1 200') {
+    return nil
+  }
+  var headers = {}
+  iter var i = 1; i < lines.length(); i++ {
+    var colon = lines[i].index_of(':')
+    if colon > 0 {
+      headers[lines[i][0, colon].trim().lower()] = lines[i][colon + 1, lines[i]
+          .length()]
+          .trim()
+    }
+  }
+  return headers
+}
+
+/**
+ * Searches the network and collects the answers.
+ *
+ * @param ?list targets: search targets, `TARGETS` when left out
+ * @param ?number seconds: how long to listen, 3 when left out
+ * @returns list of dicts `{ host, target, location, usn, server }`
+ */
+def search(targets: ?list, seconds: ?number) {
+  var wanted = targets == nil ? TARGETS : targets
+  var listen = seconds == nil ? 3 : seconds
+  var found = []
+
+  var socket = net.UdpSocket()
+  catch {
+    socket.bind('0.0.0.0:0')
+    socket.set_multicast_ttl_v4(2)
+    socket.set_read_timeout(200)
+  } as error {
+    return found
+  }
+
+  var deadline = time() + listen
+  var sends = 0
+  var next_send = time()
+
+  while time() < deadline {
+    # Multicast is easily lost on Wi-Fi, so the search goes out twice.
+    if sends < 2 and time() >= next_send {
+      for target in wanted {
+        catch {
+          socket.send_to(_search_message(target), _GROUP)
+        }
+      }
+      sends++
+      next_send = time() + 1
+    }
+
+    var packet = nil
+    catch {
+      packet = socket.peek_from(4096)
+      socket.receive_from(4096)
+    }
+    if packet == nil {
+      continue
+    }
+
+    var headers = parse_response(packet.data.to_string())
+    if headers == nil {
+      continue
+    }
+    found.append({
+      host: packet.address.ip().to_string(),
+      target: headers.get('st', ''),
+      location: headers.get('location', ''),
+      usn: headers.get('usn', ''),
+      server: headers.get('server', ''),
+    })
+  }
+
+  socket.close()
+  return found
+}

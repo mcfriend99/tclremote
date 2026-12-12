@@ -1,0 +1,509 @@
+# The application's window, used as a person would use it. The TV
+# workers, the saved state and the network search are stand-ins, so
+# what the window sends and saves can be read back.
+
+import test { * }
+import zug { Promise }
+import zug.testing { WidgetTester }
+
+import ..app.tv.device { make_tv }
+import ..app.tv.keys { PROTOCOLS }
+import ..app.ui.app { RemoteApp }
+
+# Keeps what the window sends a worker, and speaks for the worker.
+class FakeWorker {
+  var sent = []
+  var closed = false
+  var _on_message
+
+  @new(on_message: function) {
+    self._on_message = on_message
+  }
+
+  send(message) {
+    self.sent.append(message)
+  }
+
+  close() {
+    self.closed = true
+  }
+
+  emit(event: dict) {
+    self._on_message(event)
+  }
+
+  # The commands sent, leaving out the setup message.
+  ops() {
+    return self.sent.filter(@(message) => message.contains('op'))
+  }
+}
+
+# The saved state, held in memory.
+def memory_store(tvs: list, current) {
+  var saved = { tvs, current, identity: nil }
+  return {
+    saved,
+    load_state: @{
+      return { tvs: saved.tvs.clone(), current: saved.current }
+    },
+    save_state: @(tvs, current) {
+      saved['tvs'] = tvs.clone()
+      saved['current'] = current
+    },
+    load_identity: @{
+      return saved.identity
+    },
+    save_identity: @(identity) {
+      saved['identity'] = identity
+    },
+  }
+}
+
+# The application in a headless window, with every stand-in it uses.
+class Harness {
+  var tester
+  var store
+  var workers = []
+  var searches = []
+  var probes = {}
+
+  @new(tvs: list, current) {
+    self.store = memory_store(tvs, current)
+    self.tester = WidgetTester()
+    self.tester.pump_app(
+      RemoteApp({
+        store: self.store,
+        starter: @(on_message) {
+          var worker = FakeWorker(on_message)
+          self.workers.append(worker)
+          return worker
+        },
+        discovery_options: {
+          searcher: @(on_message) {
+            var worker = FakeWorker(on_message)
+            self.searches.append(worker)
+            return worker
+          },
+          prober: @(host) => Promise.resolved(self.probes.get(host)),
+        },
+      }),
+    )
+  }
+
+  # The worker of the TV on show.
+  worker() {
+    return self.workers[-1]
+  }
+
+  # Speaks for the worker of the TV on show, then draws.
+  emit(event: dict) {
+    self.worker().emit(event)
+    self.tester.pump()
+  }
+
+  # Speaks for the network search, then draws.
+  found(event: dict) {
+    self.searches[-1].emit(event)
+    self.tester.pump()
+  }
+
+  text(target: string) {
+    return self.tester.one(target).text()
+  }
+
+  shows(text: string) {
+    return !self.tester.find_text(text).is_empty()
+  }
+
+  type(target: string, text: string) {
+    self.tester.fire(target, 'changed', { text })
+    self.tester.pump()
+  }
+
+  tap(target: string) {
+    self.tester.tap(target)
+    self.tester.pump()
+  }
+
+  press(key_id: string) {
+    self.tester.fire('key-${key_id}', 'tap', { x: 10, y: 10 })
+    self.tester.pump()
+  }
+
+  key(binding: string) {
+    var used = self.tester.window().press_key(binding)
+    self.tester.pump()
+    return used
+  }
+
+  close() {
+    self.tester.dispose()
+  }
+}
+
+var roku = make_tv(PROTOCOLS.ROKU, '192.168.1.20', { name: 'Living Room' })
+var google = make_tv(PROTOCOLS.ANDROID_TV, '192.168.1.21', { name: 'Bedroom' })
+var classic = make_tv(PROTOCOLS.CLASSIC, '192.168.1.22', { name: 'Kitchen' })
+
+describe('the remote window', @{
+  it('asks to find a TV when none is saved', @{
+    var app = Harness([], nil)
+    expect(app.shows('No TV yet')).to_be_true()
+    expect(app.workers).to_be_empty()
+    app.close()
+  })
+
+  it('connects to the saved TV and shows how it is', @{
+    var app = Harness([roku], roku.id)
+    expect(app.workers).to_have_length(1)
+    expect(app.worker().sent[0].tv.id).to_equal(roku.id)
+    expect(app.text('status')).to_equal('Connecting…')
+
+    app.emit({ event: 'status', status: 'connected', message: '' })
+    expect(app.text('status')).to_equal('Connected')
+
+    app.emit({ event: 'power', on: false })
+    expect(app.text('status')).to_equal('Connected · screen off')
+
+    app.emit({ event: 'app', app: 'Netflix' })
+    expect(app.shows('Netflix')).to_be_true()
+    app.close()
+  })
+
+  it('presses the buttons clicked', @{
+    var app = Harness([roku], roku.id)
+    app.press('HOME')
+    app.press('VOLUME_UP')
+    app.press('DIGIT_4')
+    expect(app.worker().ops())
+        .to_equal([
+          { op: 'key', key: 'HOME' },
+          { op: 'key', key: 'VOLUME_UP' },
+          { op: 'key', key: 'DIGIT_4' },
+        ])
+    app.close()
+  })
+
+  it('leaves out the buttons a TV does not have', @{
+    var app = Harness([classic], classic.id)
+    expect(app.tester.one('key-ASSISTANT').props.get('enabled')).not
+        .to_equal(true)
+    app.press('ASSISTANT')
+    expect(app.worker().ops()).to_be_empty()
+    app.close()
+  })
+
+  it('takes keys from the keyboard', @{
+    var app = Harness([roku], roku.id)
+    expect(app.key('up')).to_be_true()
+    expect(app.key('7')).to_be_true()
+    expect(app.key('space')).to_be_true()
+    expect(app.key('cmd+k')).to_be_false()
+    expect(app.worker().ops())
+        .to_equal([
+          { op: 'key', key: 'UP' },
+          { op: 'key', key: 'DIGIT_7' },
+          { op: 'key', key: 'PLAY_PAUSE' },
+        ])
+    app.close()
+  })
+
+  it('offers to retry when the TV cannot be reached', @{
+    var app = Harness([roku], roku.id)
+    app.emit({
+      event: 'status',
+      status: 'offline',
+      message: 'connection refused',
+    })
+    expect(app.text('status'))
+        .to_equal('Cannot reach the TV: connection refused')
+
+    app.tap('retry')
+    expect(app.worker().ops())
+        .to_equal([
+          { op: 'reconnect' },
+        ])
+    expect(app.text('status')).to_equal('Connecting…')
+    app.close()
+  })
+
+  it('shows the volume and passing notices', @{
+    var app = Harness([google], google.id)
+    app.emit({ event: 'status', status: 'connected', message: '' })
+    app.emit({ event: 'volume', level: 12, max: 100, muted: false })
+    expect(app.shows('12')).to_be_true()
+
+    app.emit({ event: 'notice', message: 'The TV did not open that app.' })
+    expect(app.text('notice')).to_equal('The TV did not open that app.')
+
+    app.tester.advance(5)
+    expect(app.tester.find_identifier('notice')).to_be_empty()
+    app.close()
+  })
+
+  it('types text into the TV', @{
+    var app = Harness([roku], roku.id)
+    app.tester.fire('panels', 'changed', {
+      selected: [2],
+    })
+    app.tester.pump()
+    app.type('type-text', 'hello')
+    app.tap('Send')
+    expect(app.worker().ops())
+        .to_equal([
+          { op: 'text', text: 'hello' },
+        ])
+    expect(app.tester.one('type-text').props.get('text')).to_equal('')
+    app.close()
+  })
+
+  it('opens the apps a Roku TV lists', @{
+    var app = Harness([roku], roku.id)
+    app.tester.fire('panels', 'changed', {
+      selected: [1],
+    })
+    app.emit({
+      event: 'apps',
+      apps: [
+        { id: '12', name: 'Netflix', icon: nil },
+      ],
+    })
+    app.tester.fire('app-Netflix', 'tap', { x: 10, y: 10 })
+    app.tap('HDMI 1')
+    expect(app.worker().ops())
+        .to_equal([
+          { op: 'launch', app: '12' },
+          { op: 'code', code: 'InputHDMI1' },
+        ])
+    app.close()
+  })
+
+  it('opens apps and links on a Google TV', @{
+    var app = Harness([google], google.id)
+    app.tester.fire('panels', 'changed', {
+      selected: [1],
+    })
+    app.tester.pump()
+    app.tester.fire('app-YouTube', 'tap', { x: 10, y: 10 })
+    app.type('app-link', 'https://www.netflix.com/title/80057281')
+    app.tap('Open')
+    var launched = app.worker().ops().map(@(op) => op.app)
+    expect(launched[0]).to_contain('youtube')
+    expect(launched[1]).to_equal('https://www.netflix.com/title/80057281')
+    app.close()
+  })
+
+  it('saves what the TV says about itself', @{
+    var app = Harness([roku], roku.id)
+    app.emit({ event: 'info', name: 'Den', model: '55R635', vendor: 'TCL' })
+    var saved = app.store.saved.tvs[0]
+    expect(saved.name).to_equal('Den')
+    expect(saved.model).to_equal('55R635')
+    expect(saved.vendor).to_equal('TCL')
+    app.close()
+  })
+})
+
+describe('pairing', @{
+  it('opens by itself and pairs with the code typed', @{
+    var app = Harness([google], google.id)
+    app.emit({ event: 'status', status: 'needs_pairing', message: '' })
+    expect(app.shows('Pair with Bedroom')).to_be_true()
+    expect(app.worker().ops())
+        .to_equal([
+          { op: 'pair' },
+        ])
+    expect(app.shows('Waiting for the TV…')).to_be_true()
+
+    app.emit({ event: 'pairing', stage: 'code', message: '' })
+    expect(app.shows('Type the code shown on the TV.')).to_be_true()
+
+    app.type('pairing-code', 'a1b2c3')
+    app.tap('Pair')
+    expect(app.worker().ops()[-1]).to_equal({ op: 'pair_code', code: 'A1B2C3' })
+
+    app.emit({ event: 'pairing', stage: 'wrong_code', message: '' })
+    expect(app.shows('That code does not match. Check the TV and try again.'))
+        .to_be_true()
+
+    app.emit({ event: 'paired' })
+    app.emit({ event: 'pairing', stage: 'done', message: '' })
+    expect(app.shows('Pair with Bedroom')).to_be_false()
+    expect(app.store.saved.tvs[0].paired).to_be_true()
+    app.close()
+  })
+
+  it('opens by itself only once, and again from the status line', @{
+    var app = Harness([google], google.id)
+    app.emit({ event: 'status', status: 'needs_pairing', message: '' })
+    app.tap('Cancel')
+    expect(app.worker().ops())
+        .to_equal([
+          { op: 'pair' },
+          { op: 'pair_cancel' },
+        ])
+    expect(app.shows('Pair with Bedroom')).to_be_false()
+
+    app.emit({ event: 'status', status: 'needs_pairing', message: '' })
+    expect(app.shows('Pair with Bedroom')).to_be_false()
+
+    app.tap('pair')
+    expect(app.shows('Pair with Bedroom')).to_be_true()
+    app.close()
+  })
+
+  it('offers to try again when pairing fails', @{
+    var app = Harness([google], google.id)
+    app.emit({ event: 'status', status: 'needs_pairing', message: '' })
+    app.emit({
+      event: 'pairing',
+      stage: 'failed',
+      message: 'the TV closed the connection',
+    })
+    expect(app.shows('Pairing did not finish: the TV closed the connection'))
+        .to_be_true()
+    app.tap('Try Again')
+    expect(app.worker().ops())
+        .to_equal([
+          { op: 'pair' },
+          { op: 'pair' },
+        ])
+    app.close()
+  })
+
+  it('saves the identity the worker makes', @{
+    var app = Harness([google], google.id)
+    app.emit({
+      event: 'identity',
+      identity: { certificate: 'cert', key: 'key' },
+    })
+    expect(app.store.saved.identity)
+        .to_equal({ certificate: 'cert', key: 'key' })
+    app.close()
+  })
+})
+
+describe('finding TVs', @{
+  it('adds a TV the search finds', @{
+    var app = Harness([], nil)
+    app.tap('find-tvs-empty')
+    expect(app.searches[0].sent)
+        .to_equal([
+          { scan: false },
+        ])
+    expect(app.shows('Looking for TVs…')).to_be_true()
+
+    app.found({ event: 'found', tv: roku })
+    app.found({ event: 'done' })
+    expect(app.shows('Found 1 TV.')).to_be_true()
+
+    app.tap('add-192.168.1.20')
+    expect(app.text('add-192.168.1.20')).to_equal('Added')
+    expect(app.workers).to_have_length(1)
+    expect(app.store.saved.tvs.map(@(tv) => tv.id)).to_equal([roku.id])
+    expect(app.store.saved.current).to_equal(roku.id)
+
+    app.tap('Done')
+    expect(app.shows('Find TVs')).to_be_false()
+    expect(app.searches[0].closed).to_be_true()
+    app.close()
+  })
+
+  it('scans the whole network when asked', @{
+    var app = Harness([], nil)
+    app.tap('find-tvs-empty')
+    app.found({ event: 'done' })
+    app.tap('Scan Whole Network')
+    expect(app.searches).to_have_length(2)
+    expect(app.searches[1].sent)
+        .to_equal([
+          { scan: true },
+        ])
+    app.found({ event: 'scanning' })
+    expect(app.shows('Trying every address on the network…')).to_be_true()
+    app.close()
+  })
+
+  it('checks an address typed by hand', @{
+    var app = Harness([], nil)
+    app.probes['192.168.1.22'] = classic
+    app.tap('find-tvs-empty')
+
+    app.type('address', 'tv.local')
+    app.tap('Check')
+    expect(app.shows('Type the TV’s IP address, such as 192.168.1.20.'))
+        .to_be_true()
+
+    app.type('address', '192.168.1.99')
+    app.tap('Check')
+    expect(app.shows('No TV this remote can control answered at 192.168.1.99.'))
+        .to_be_true()
+
+    app.type('address', '192.168.1.22')
+    app.tap('Check')
+    expect(app.text('add-192.168.1.22')).to_equal('Add')
+    app.close()
+  })
+
+  it('shows saved TVs as added', @{
+    var app = Harness([roku], roku.id)
+    app.tap('find-tvs')
+    app.found({ event: 'found', tv: roku })
+    expect(app.text('add-192.168.1.20')).to_equal('Added')
+    app.close()
+  })
+})
+
+describe('saved TVs', @{
+  it('switches between them', @{
+    var app = Harness([roku, google], roku.id)
+    app.tester.fire('tv-picker', 'changed', { selected: 1 })
+    app.tester.pump()
+    expect(app.workers).to_have_length(2)
+    expect(app.workers[0].closed).to_be_true()
+    expect(app.worker().sent[0].tv.id).to_equal(google.id)
+    expect(app.store.saved.current).to_equal(google.id)
+    app.close()
+  })
+
+  it('opens the first when the saved choice is gone', @{
+    var app = Harness([google, roku], 'roku@10.0.0.9')
+    expect(app.worker().sent[0].tv.id).to_equal(google.id)
+    app.close()
+  })
+
+  it('forgets one after asking', @{
+    var app = Harness([roku], roku.id)
+    app.tester.choose_menu('TV', 'Forget This TV…')
+    app.tester.pump()
+    app.tester.backend.answer_dialog({ button: 0, suppressed: false })
+    app.tester.pump()
+    expect(app.workers[0].closed).to_be_true()
+    expect(app.store.saved.tvs).to_be_empty()
+    expect(app.shows('No TV yet')).to_be_true()
+    app.close()
+  })
+
+  it('keeps one when the question is cancelled', @{
+    var app = Harness([roku], roku.id)
+    app.tester.choose_menu('TV', 'Forget This TV…')
+    app.tester.pump()
+    app.tester.backend.answer_dialog({ button: 1, suppressed: false })
+    app.tester.pump()
+    expect(app.workers[0].closed).to_be_false()
+    expect(app.shows('No TV yet')).to_be_false()
+    app.close()
+  })
+
+  it('presses keys from the menus', @{
+    var app = Harness([roku], roku.id)
+    app.tester.choose_menu('Remote', 'Power')
+    app.tester.choose_menu('Remote', 'Mute')
+    expect(app.worker().ops())
+        .to_equal([
+          { op: 'key', key: 'POWER' },
+          { op: 'key', key: 'MUTE' },
+        ])
+    app.close()
+  })
+})

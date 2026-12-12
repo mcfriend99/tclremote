@@ -1,0 +1,200 @@
+/**
+ * @module remote_key
+ *
+ * A button on the remote. It is drawn rather than an AppKit button so
+ * it can be round, take a colour, and light up when pressed, as a
+ * remote's keys do.
+ */
+
+import zug { * }
+
+/**
+ * Colours for the remote's keys. Each key's face is a translucent
+ * grey, so the same key reads well over a light or a dark window.
+ *
+ * @type dict
+ */
+var FACES = { NORMAL: Color.gray(0.5, 0.16), HOVER: Color.gray(0.5, 0.28) }
+
+/**
+ * One key.
+ */
+class RemoteKey < StatefulWidget {
+  /**
+   * The key's id, used for its accessibility identifier.
+   * @type string
+   */
+  var id = ''
+
+  /**
+   * Words for the key, for its tooltip and for VoiceOver.
+   * @type string
+   */
+  var label = ''
+
+  /**
+   * @type ?string
+   */
+  var symbol
+
+  /**
+   * Text shown when there is no symbol.
+   * @type string
+   */
+  var text = ''
+
+  /**
+   * @type ?function
+   */
+  var on_press
+
+  /**
+   * @type number
+   */
+  var width = 52
+
+  /**
+   * @type number
+   */
+  var height = 52
+
+  /**
+   * A colour for the face, such as red for power.
+   * @type ?Color
+   */
+  var color
+
+  /**
+   * The colour of the symbol or text.
+   * @type ?Color
+   */
+  var ink
+
+  /**
+   * The symbol's size in points.
+   * @type number
+   */
+  var symbol_size = 17
+
+  /**
+   * @param string id
+   * @param string label
+   * @param ?function on_press: `nil` shows the key disabled
+   * @param ?dict options: `symbol`, `text`, `width`, `height`, `color`,
+   *    `ink` and `symbol_size`
+   */
+  @new(id: string, label: string, on_press: ?function, options: ?dict) {
+    var o = options == nil ? {} : options
+    self.id = id
+    self.label = label
+    self.on_press = on_press
+    self.symbol = o.get('symbol')
+    self.text = o.get('text', '')
+    self.width = o.get('width', 52)
+    self.height = o.get('height', 52)
+    self.color = o.get('color')
+    self.ink = o.get('ink')
+    self.symbol_size = o.get('symbol_size', 17)
+  }
+
+  create_state() {
+    return RemoteKeyState()
+  }
+}
+
+class RemoteKeyState < State {
+  var hovered = false
+  var lit = false
+  var _timer
+
+  dispose() {
+    if self._timer != nil {
+      self._timer.cancel()
+    }
+  }
+
+  press() {
+    var on_press = self.widget.on_press
+    if on_press == nil {
+      return
+    }
+    on_press()
+    if self._timer != nil {
+      self._timer.cancel()
+    }
+    self.set_state(@{
+      self.lit = true
+    })
+    self._timer = Timer(Duration.ms(140), @{
+      if self.mounted() {
+        self.set_state(@{
+          self.lit = false
+        })
+      }
+    })
+  }
+
+  build(context) {
+    var key = self.widget
+    var enabled = key.on_press != nil
+    var face = key.color == nil
+        ? (self.hovered and enabled ? FACES.HOVER : FACES.NORMAL)
+        : key.color
+    if self.lit {
+      face = Color.system('accent')
+    } else if key.color != nil and self.hovered and enabled {
+      face = key.color.with_alpha(0.8)
+    }
+    var ink = self.lit
+        ? Color.WHITE
+        : (key.ink == nil ? Color.system('label') : key.ink)
+
+    var face_content = key.symbol != nil
+        ? Icon(key.symbol, {
+            size: key.symbol_size,
+            weight: FontWeight.MEDIUM,
+            color: ink,
+          })
+        : Text(key.text, {
+            style: TextStyle({
+              size: 15,
+              weight: FontWeight.SEMIBOLD,
+              color: ink,
+            }),
+          })
+
+    var radius = key.width.min(key.height) / 2
+
+    return PointerArea(
+      Box({
+        width: key.width,
+        height: key.height,
+        radius,
+        color: face,
+        opacity: enabled ? 1 : 0.35,
+        child: Center(face_content),
+      }),
+      {
+        on_tap: enabled
+            ? @(event) {
+                self.press()
+              }
+            : nil,
+        on_enter: @{
+          self.set_state(@{
+            self.hovered = true
+          })
+        },
+        on_exit: @{
+          self.set_state(@{
+            self.hovered = false
+          })
+        },
+        cursor: enabled ? Cursor.POINTING_HAND : Cursor.ARROW,
+        tooltip: key.label,
+        accessibility_label: key.label,
+        accessibility_identifier: 'key-' + key.id,
+      },
+    )
+  }
+}

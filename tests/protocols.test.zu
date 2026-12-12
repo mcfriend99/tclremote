@@ -1,0 +1,101 @@
+# Roku TVs and earlier TCL smart TVs, against stand-in TVs on local
+# ports.
+
+import isolate
+import test { * }
+
+isolate.configure(16)
+
+import ._fakes
+import ..app.protocols.classic { ClassicTv, ClassicError, key_message }
+import ..app.protocols.roku { RokuTv }
+
+def start(fake, seconds) {
+  var ready = isolate.channel(1)
+  var events = isolate.channel(64)
+  var task = isolate.spawn(fake, ready, events, seconds)
+  return { port: ready.recv(5), events, task }
+}
+
+describe('a Roku TV', @{
+  it('describes itself', @{
+    var tv = start(_fakes.roku, 3)
+    var roku = RokuTv('127.0.0.1', tv.port)
+    expect(roku.device_info()).to_equal({
+      name: 'Living Room',
+      model: 'TCL•Roku TV',
+      vendor: 'TCL',
+      serial: 'X00000ABCDEF',
+      power_on: true,
+      is_tv: true,
+    })
+    expect(roku.active_app()).to_be('Netflix')
+    roku.close()
+    tv.task.join()
+  })
+
+  it('lists its apps and inputs', @{
+    var tv = start(_fakes.roku, 3)
+    var roku = RokuTv('127.0.0.1', tv.port)
+    expect(roku.apps())
+        .to_equal([
+          { id: 'tvinput.hdmi1', name: 'HDMI 1', kind: 'tvin' },
+          { id: '12', name: 'Netflix', kind: 'appl' },
+          { id: '837', name: 'YouTube & Shorts', kind: 'appl' },
+        ])
+    expect(roku.icon('12')).to_equal(bytes([0x89, 0x50, 0x4e, 0x47]))
+    roku.close()
+    tv.task.join()
+  })
+
+  it('presses keys, types and launches apps', @{
+    var tv = start(_fakes.roku, 3)
+    var roku = RokuTv('127.0.0.1', tv.port)
+    roku.press('VolumeUp')
+    expect(tv.events.recv(3)).to_equal({ step: 'keypress', key: 'VolumeUp' })
+    roku.type_text('a b')
+    expect(tv.events.recv(3).key).to_be('Lit_a')
+    expect(tv.events.recv(3).key).to_be('Lit_%20')
+    expect(tv.events.recv(3).key).to_be('Lit_b')
+    roku.launch('837')
+    expect(tv.events.recv(3)).to_equal({ step: 'launch', app: '837' })
+    roku.close()
+    tv.task.join()
+  })
+})
+
+describe('an earlier TCL TV', @{
+  it('writes the key as TCL remote XML', @{
+    expect(key_message('TR_KEY_POWER')).to_be(
+      '<?xml version="1.0" encoding="utf-8"?><root><action name="setKey" ' +
+          'eventAction="TR_DOWN" keyCode="TR_KEY_POWER" /></root>',
+    )
+  })
+
+  it('refuses anything that is not a key code', @{
+    expect(@{
+      key_message('TR_KEY_POWER" /><x')
+    }).to_raise_instance_of(ValueError)
+  })
+
+  it('sends each key over one connection', @{
+    var tv = start(_fakes.classic, 2)
+    var set = ClassicTv('127.0.0.1', tv.port)
+    set.connect()
+    set.press('TR_KEY_VOL_UP')
+    set.press('TR_KEY_OK')
+    expect(tv.events.recv(3).code).to_be('TR_KEY_VOL_UP')
+    expect(tv.events.recv(3).code).to_be('TR_KEY_OK')
+    set.close()
+    tv.task.join()
+  })
+
+  it('says so when no TV is there', @{
+    var tv = start(_fakes.classic, 0.2)
+    tv.task.join()
+    var set = ClassicTv('127.0.0.1', tv.port)
+    expect(@{
+      set.press('TR_KEY_OK')
+    }).to_raise_instance_of(ClassicError)
+  })
+})

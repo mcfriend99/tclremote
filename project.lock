@@ -1,0 +1,11 @@
+# Written by zuri: the exact packages this project was resolved to.
+# Change project.toml and run `zuri install` rather than editing this file.
+
+version = 1
+
+[[package]]
+name = "zug"
+version = "0.1.0"
+source = "git+https://github.com/zuri-lang/zug#e0fe14e02663902b1ad9aa75e868ce346165fad4"
+checksum = "sha256:1e0fe8f0f1fbdfe3636dd49c7ff5fdf400c4aa1ccbf45557c4cb3f4ec6745a24"
+dependencies = []

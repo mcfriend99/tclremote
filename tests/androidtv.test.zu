@@ -1,0 +1,168 @@
+# Pairing with and controlling Android TV and Google TV sets, against
+# a stand-in TV that speaks the protocol over real TLS connections.
+
+import isolate
+import test { * }
+
+isolate.configure(32)
+
+import ._fakes
+import ..app.protocols.androidtv.identity { generate, pairing_secret }
+import ..app.protocols.androidtv.link { NotPairedError }
+import ..app.protocols.androidtv.pairing { Pairing, WrongCodeError }
+import ..app.protocols.androidtv.remote { RemoteSession }
+import ..app.support.der
+import ..app.support.encoding { to_hex }
+
+var client = generate('Test Remote')
+var server = generate('Fake TV')
+
+def start_pairing_tv() {
+  var ready = isolate.channel(1)
+  var events = isolate.channel(16)
+  var task = isolate.spawn(
+    _fakes.android_pairing,
+    ready,
+    events,
+    server.to_dict(),
+    client.public_key(),
+  )
+  return { port: ready.recv(5), events, task }
+}
+
+def start_remote_tv(paired) {
+  var ready = isolate.channel(1)
+  var events = isolate.channel(64)
+  var task = isolate.spawn(
+    _fakes.android_remote,
+    ready,
+    events,
+    server.to_dict(),
+    paired,
+  )
+  return { port: ready.recv(5), events, task }
+}
+
+describe('the client certificate', @{
+  it('carries the public key of its private key', @{
+    var from_certificate = der.certificate_public_key(
+      der.pem_body(client.certificate_pem),
+    )
+    expect(from_certificate.modulus).to_equal(client.public_key().modulus)
+    expect(to_hex(from_certificate.exponent)).to_be('010001')
+    expect(from_certificate.modulus.length()).to_be(256)
+  })
+
+  it('survives a round trip through plain data', @{
+    var copy = client.to_dict()
+    expect(copy.certificate).to_start_with('-----BEGIN CERTIFICATE-----')
+    expect(copy.key).to_contain('PRIVATE KEY')
+  })
+})
+
+describe('the pairing secret', @{
+  it('refuses a code that is not six hexadecimal digits', @{
+    var key = client.public_key()
+    expect(pairing_secret(key, key, '12345')).to_be_nil()
+    expect(pairing_secret(key, key, 'zzzzzz')).to_be_nil()
+  })
+})
+
+describe('pairing', @{
+  it('pairs with the code the TV shows', @{
+    var tv = start_pairing_tv()
+    var pairing = Pairing.begin('127.0.0.1', client, 'Test Remote', tv.port)
+
+    expect(tv.events.recv(5)).to_equal({ step: 'request', name: 'Test Remote' })
+    expect(tv.events.recv(5).has).to_be_true()
+    expect(tv.events.recv(5).has).to_be_true()
+    var shown = tv.events.recv(5)
+    expect(shown.code).to_have_length(6)
+
+    pairing.finish(shown.code.upper())
+    expect(tv.events.recv(5)).to_equal({ step: 'secret', good: true })
+    tv.task.join()
+  })
+
+  it('turns away a mistyped code before sending it', @{
+    var tv = start_pairing_tv()
+    var pairing = Pairing.begin('127.0.0.1', client, 'Test Remote', tv.port)
+    tv.events.recv(5)
+    tv.events.recv(5)
+    tv.events.recv(5)
+    var code = tv.events.recv(5).code
+
+    # The first two digits check the rest, so changing them makes the
+    # code wrong in a way that is caught here.
+    var check = (code[0, 2].to_number(16) + 1) % 256
+    var wrong = check.hex().lpad(2, '0') + code[2, 6]
+    expect(@{
+      pairing.finish(wrong)
+    }).to_raise_instance_of(WrongCodeError)
+
+    pairing.finish(code)
+    expect(tv.events.recv(5).good).to_be_true()
+    tv.task.join()
+  })
+})
+
+describe('a remote session', @{
+  it('answers the TV and reports its state', @{
+    var tv = start_remote_tv(true)
+    var events = []
+    var session = RemoteSession.connect(
+      '127.0.0.1',
+      client,
+      'Test Remote',
+      @(event) {
+        events.append(event)
+      },
+      tv.port,
+    )
+
+    expect(tv.events.recv(5))
+        .to_equal({ step: 'configure', features: 614, package: 'atvremote' })
+    var deadline = time() + 5
+    while events.length() < 4 and time() < deadline {
+      session.poll()
+    }
+
+    expect(tv.events.recv(5)).to_equal({ step: 'set_active', active: 614 })
+    expect(tv.events.recv(5)).to_equal({ step: 'ping', value: 99 })
+    expect(
+      events[0],
+    ).to_equal({ event: 'info', model: '65C845', vendor: 'TCL', version: '11' })
+    expect(events).to_contain_equal({ event: 'power', on: true })
+    expect(
+      events,
+    ).to_contain_equal({ event: 'volume', level: 12, max: 100, muted: false })
+    expect(events).to_contain_equal({ event: 'app', app: 'com.netflix.ninja' })
+
+    session.press(24)
+    expect(tv.events.recv(5)).to_equal({ step: 'key', code: 24, direction: 3 })
+    session.launch('https://www.youtube.com')
+    expect(tv.events.recv(5))
+        .to_equal({ step: 'launch', link: 'https://www.youtube.com' })
+    session.type_text('news')
+    expect(tv.events.recv(5))
+        .to_equal({ step: 'text', ime: 4, field: 9, text: 'news' })
+
+    session.close()
+    expect(tv.events.recv(5)).to_equal({ step: 'closed' })
+    tv.task.join()
+  })
+
+  it('says so when the TV does not know this remote', @{
+    var tv = start_remote_tv(false)
+    expect(@{
+      RemoteSession.connect(
+        '127.0.0.1',
+        client,
+        'Test Remote',
+        @(event) {},
+        tv.port,
+      )
+    }).to_raise_instance_of(NotPairedError)
+    tv.task.join()
+  })
+})

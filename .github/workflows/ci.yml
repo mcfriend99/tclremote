@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: Test and build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zuri
+        run: |
+          curl -fsSL https://zurilang.org/install.sh | sh -s -- --version 0.1.2 --no-modify-path
+          echo "$HOME/.zuri/bin" >> "$GITHUB_PATH"
+
+      - name: Install packages
+        run: zuri restore
+
+      - name: Test
+        run: zuri test --timeout 120s
+
+      - name: Build the app
+        run: zuri bundle --format app

@@ -1,0 +1,193 @@
+# The background worker that controls a TV, driven through its
+# channels as the interface drives it.
+
+import isolate
+import test { * }
+
+isolate.configure(32)
+
+import ._fakes
+import ..app.protocols.androidtv.identity { generate }
+import ..app.tv.device { make_tv }
+import ..app.tv.keys { PROTOCOLS }
+import ..app.workers
+
+def start_worker(setup) {
+  var inbox = isolate.channel(16)
+  var outbox = isolate.channel(64)
+  var task = isolate.spawn(workers.session_worker, inbox, outbox)
+  inbox.send(setup)
+  return { inbox, outbox, task }
+}
+
+# Collects events until one satisfies `done`, or five seconds pass.
+def events_until(worker, done) {
+  var seen = []
+  var deadline = time() + 5
+  while time() < deadline {
+    var event = worker.outbox.try_recv()
+    if event == nil {
+      continue
+    }
+    seen.append(event)
+    if done(event) {
+      break
+    }
+  }
+  return seen
+}
+
+def stop(worker) {
+  worker.inbox.close()
+  worker.task.join()
+}
+
+describe('a Roku TV session', @{
+  it('connects, reports the TV and its apps, and presses keys', @{
+    var ready = isolate.channel(1)
+    var tv_events = isolate.channel(64)
+    var fake = isolate.spawn(_fakes.roku, ready, tv_events, 4)
+    var tv = make_tv(PROTOCOLS.ROKU, '127.0.0.1')
+    tv['port'] = ready.recv(5)
+
+    var worker = start_worker({ tv, identity: nil, client_name: 'Test' })
+    var seen = events_until(worker, @(event) => event.event == 'apps')
+    expect(
+      seen,
+    ).to_contain_equal({ event: 'status', status: 'connecting', message: '' })
+    expect(seen)
+        .to_contain_equal({ event: 'status', status: 'connected', message: '' })
+    expect(seen).to_contain_equal({ event: 'power', on: true })
+    expect(seen).to_contain_equal({ event: 'app', app: 'Netflix' })
+    var apps = seen[seen.length() - 1].apps
+    expect(apps.map(@(app) => app.name))
+        .to_equal(['Netflix', 'YouTube & Shorts'])
+
+    worker.inbox.send({ op: 'key', key: 'HOME' })
+    expect(tv_events.recv(3)).to_equal({ step: 'keypress', key: 'Home' })
+    worker.inbox.send({ op: 'key', key: 'DIGIT_7' })
+    expect(tv_events.recv(3)).to_equal({ step: 'keypress', key: 'Lit_7' })
+    worker.inbox.send({ op: 'launch', app: '12' })
+    expect(tv_events.recv(3)).to_equal({ step: 'launch', app: '12' })
+
+    stop(worker)
+    fake.join()
+  })
+
+  it('reports a TV that does not answer as offline', @{
+    var tv = make_tv(PROTOCOLS.ROKU, '127.0.0.1')
+    tv['port'] = 9
+    var worker = start_worker({ tv, identity: nil, client_name: 'Test' })
+    var seen = events_until(
+      worker,
+      @(event) => event.get('status') == 'offline',
+    )
+    expect(seen[seen.length() - 1].status).to_be('offline')
+    stop(worker)
+  })
+})
+
+describe('an Android TV session', @{
+  it('asks for pairing, pairs, and then controls the TV', @{
+    var server = generate('Fake TV')
+    var client = generate('Test')
+
+    var remote_ready = isolate.channel(1)
+    var remote_events = isolate.channel(64)
+    var refusing = isolate.spawn(
+      _fakes.android_remote,
+      remote_ready,
+      remote_events,
+      server.to_dict(),
+      false,
+    )
+    var tv = make_tv(PROTOCOLS.ANDROID_TV, '127.0.0.1')
+    tv['port'] = remote_ready.recv(5)
+
+    var pairing_ready = isolate.channel(1)
+    var pairing_events = isolate.channel(16)
+    var pairing_tv = isolate.spawn(
+      _fakes.android_pairing,
+      pairing_ready,
+      pairing_events,
+      server.to_dict(),
+      client.public_key(),
+    )
+    tv['pairing_port'] = pairing_ready.recv(5)
+
+    var worker = start_worker({
+      tv,
+      identity: client.to_dict(),
+      client_name: 'Test',
+    })
+    var seen = events_until(
+      worker,
+      @(event) => event.get('status') == 'needs_pairing',
+    )
+    expect(seen[seen.length() - 1].status).to_be('needs_pairing')
+    refusing.join()
+
+    # The TV accepts this remote once pairing is done, so the next
+    # session it serves is a paired one.
+    var accepting = isolate.spawn(
+      _fakes.android_remote,
+      remote_ready,
+      remote_events,
+      server.to_dict(),
+      true,
+    )
+    var paired_port = remote_ready.recv(5)
+
+    worker.inbox.send({ op: 'pair' })
+    seen = events_until(worker, @(event) => event.event == 'pairing')
+    expect(seen[seen.length() - 1].stage).to_be('code')
+
+    var code = nil
+    while code == nil {
+      code = pairing_events.recv(5).get('code')
+    }
+
+    # The worker reconnects to the port it was set up with, so the
+    # paired fake has to be reached through a fresh worker on its port.
+    worker.inbox.send({ op: 'pair_code', code })
+    seen = events_until(worker, @(event) => event.event == 'paired')
+    expect(seen)
+        .to_contain_equal({ event: 'pairing', stage: 'done', message: '' })
+    pairing_tv.join()
+    stop(worker)
+
+    tv['port'] = paired_port
+    tv['paired'] = true
+    var second = start_worker({
+      tv,
+      identity: client.to_dict(),
+      client_name: 'Test',
+    })
+    seen = events_until(second, @(event) => event.event == 'app')
+    expect(seen)
+        .to_contain_equal({ event: 'status', status: 'connected', message: '' })
+    expect(
+      seen,
+    ).to_contain_equal({ event: 'volume', level: 12, max: 100, muted: false })
+
+    second.inbox.send({ op: 'key', key: 'MUTE' })
+    var key = nil
+    while key == nil or key.step != 'key' {
+      key = remote_events.recv(5)
+    }
+    expect(key.code).to_be(164)
+
+    stop(second)
+    accepting.join()
+  })
+
+  it('makes a certificate when it has none', @{
+    var tv = make_tv(PROTOCOLS.ANDROID_TV, '127.0.0.1')
+    tv['port'] = 9
+    var worker = start_worker({ tv, identity: nil, client_name: 'Test' })
+    var seen = events_until(worker, @(event) => event.event == 'identity')
+    var identity = seen[seen.length() - 1].identity
+    expect(identity.certificate).to_start_with('-----BEGIN CERTIFICATE-----')
+    stop(worker)
+  })
+})

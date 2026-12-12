@@ -1,0 +1,573 @@
+/**
+ * @module session
+ *
+ * Controlling one TV. A controller owns the connection for its kind of
+ * TV, carries out commands from the interface, and reports what
+ * happens as events. It runs on a worker isolate, so a slow or silent
+ * TV never holds up the window.
+ *
+ * Commands are dictionaries with an `op`:
+ *
+ * | `op` | Other keys | Does |
+ * | - | - | - |
+ * | `key` | `key`, a key id from `tv.keys` | presses the button |
+ * | `code` | `code`, a protocol's own key code | presses that key |
+ * | `launch` | `app`, an app id or link | opens the app |
+ * | `text` | `text` | types into the field that has focus |
+ * | `pair` | none | asks an Android TV to show a pairing code |
+ * | `pair_code` | `code` | finishes pairing with the code |
+ * | `pair_cancel` | none | gives up pairing |
+ * | `reconnect` | none | connects again now |
+ *
+ * Events are dictionaries with an `event`:
+ *
+ * | `event` | Other keys |
+ * | - | - |
+ * | `status` | `status` (`connecting`, `connected`, `offline` or `needs_pairing`), `message` |
+ * | `pairing` | `stage` (`code`, `done`, `wrong_code` or `failed`), `message` |
+ * | `info` | `name`, `model`, `vendor` |
+ * | `power` | `on` |
+ * | `volume` | `level`, `max`, `muted` |
+ * | `app` | `app`, the app in front |
+ * | `apps` | `apps`, a list of `{ id, name, icon }` |
+ * | `identity` | `identity`, a new certificate to save |
+ * | `paired` | none, sent once pairing succeeds |
+ * | `notice` | `message`, something the person should know |
+ */
+
+import .protocols.androidtv.identity { Identity, generate }
+import .protocols.androidtv.link { NotPairedError }
+import .protocols.androidtv.pairing { Pairing, WrongCodeError }
+import .protocols.androidtv.remote { RemoteSession }
+import .protocols.classic { ClassicTv }
+import .protocols.roku { RokuTv }
+import .tv.keys { PROTOCOLS, key }
+
+# Seconds between attempts to reach a TV that is not answering.
+var _RETRY = 5
+
+/**
+ * What every controller shares: the TV, the event channel, and the
+ * bookkeeping for reconnecting.
+ */
+class Controller {
+  /**
+   * The TV record.
+   * @type dict
+   */
+  var tv
+
+  var _emit
+  var _status = ''
+  var _next_attempt = 0
+
+  @new(tv: dict, emit: function) {
+    self.tv = tv
+    self._emit = emit
+  }
+
+  /**
+   * Sends an event to the interface.
+   *
+   * @param dict event
+   */
+  emit(event: dict) {
+    self._emit(event)
+  }
+
+  /**
+   * Reports a change of connection status. Repeats are dropped, so a
+   * TV that stays offline is reported once.
+   *
+   * @param string status
+   * @param ?string message
+   */
+  set_status(status: string, message: ?string) {
+    if status == self._status {
+      return
+    }
+    self._status = status
+    self.emit({ event: 'status', status, message: message or '' })
+  }
+
+  /**
+   * The status last reported.
+   *
+   * @returns string
+   */
+  status() {
+    return self._status
+  }
+
+  /**
+   * Whether a reconnection attempt is due, and if so, books the one
+   * after it.
+   *
+   * @returns bool
+   */
+  attempt_due() {
+    if time() < self._next_attempt {
+      return false
+    }
+    self._next_attempt = time() + _RETRY
+    return true
+  }
+
+  /**
+   * Makes the next attempt happen straight away.
+   */
+  attempt_now() {
+    self._next_attempt = 0
+  }
+
+  /**
+   * The code `key_id` has on this TV.
+   *
+   * @param string key_id
+   * @returns any the code, or `nil` when this TV has no such button
+   */
+  code_for(key_id: string) {
+    var entry = key(key_id)
+    return entry == nil ? nil : entry.code(self.tv.protocol)
+  }
+
+  /**
+   * Connects for the first time.
+   */
+  start() {}
+
+  /**
+   * Does what the TV needs between commands: reading what it sent, or
+   * connecting again.
+   */
+  tick() {}
+
+  /**
+   * Carries out one command.
+   *
+   * @param dict command
+   */
+  handle(command: dict) {}
+
+  /**
+   * Closes the connection.
+   */
+  stop() {}
+}
+
+/**
+ * Google TV and Android TV sets.
+ */
+class AndroidTvController < Controller {
+  var _identity
+  var _client_name = ''
+  var _session
+  var _pairing
+  var _port
+
+  /**
+   * @param dict tv
+   * @param function emit
+   * @param ?dict identity: the saved certificate, or `nil` to make one
+   * @param string client_name: the name the TV shows for this remote
+   */
+  @new(tv: dict, emit: function, identity: ?dict, client_name: string) {
+    parent(tv, emit)
+    self._client_name = client_name
+    self._port = tv.get('port')
+    if identity != nil {
+      self._identity = Identity.from_dict(identity)
+    }
+  }
+
+  _ensure_identity() {
+    if self._identity == nil {
+      self._identity = generate(self._client_name)
+      self.emit({ event: 'identity', identity: self._identity.to_dict() })
+    }
+  }
+
+  start() {
+    self._ensure_identity()
+    self._connect()
+  }
+
+  _connect() {
+    self.set_status('connecting')
+    catch {
+      self._session = RemoteSession.connect(
+        self.tv.host,
+        self._identity,
+        self._client_name,
+        @(event) {
+          self.emit(event)
+        },
+        self._port,
+      )
+    } as error {
+      self._session = nil
+      if instance_of(error, NotPairedError) {
+        self.set_status(
+          'needs_pairing',
+          'Pair this Mac with the TV to control it.',
+        )
+      } else {
+        self.set_status('offline', error.message)
+      }
+      return
+    }
+    self.set_status('connected')
+  }
+
+  tick() {
+    if self._session != nil {
+      catch {
+        self._session.poll()
+      } as error {
+        self._session = nil
+        self.set_status('offline', error.message)
+      }
+      return
+    }
+    if self._pairing == nil and
+        self.status() == 'offline' and
+        self.attempt_due() {
+      self._connect()
+    }
+  }
+
+  handle(command: dict) {
+    using command.op {
+      when 'key' {
+        var code = self.code_for(command.key)
+        if code != nil {
+          self._send(@() => self._session.press(code))
+        }
+      }
+      when 'code' {
+        self._send(@() => self._session.press(command.code))
+      }
+      when 'launch' {
+        self._send(@() => self._session.launch(command.app))
+      }
+      when 'text' {
+        self._send(@() => self._session.type_text(command.text))
+      }
+      when 'pair' {
+        self._begin_pairing()
+      }
+      when 'pair_code' {
+        self._finish_pairing(command.code)
+      }
+      when 'pair_cancel' {
+        if self._pairing != nil {
+          self._pairing.cancel()
+          self._pairing = nil
+        }
+      }
+      when 'reconnect' {
+        if self._session != nil {
+          self._session.close()
+          self._session = nil
+        }
+        self._connect()
+      }
+    }
+  }
+
+  _send(action: function) {
+    if self._session == nil {
+      self.emit({ event: 'notice', message: 'The TV is not connected.' })
+      return
+    }
+    catch {
+      action()
+    } as error {
+      self._session = nil
+      self.set_status('offline', error.message)
+      self.attempt_now()
+    }
+  }
+
+  _begin_pairing() {
+    self._ensure_identity()
+    if self._pairing != nil {
+      self._pairing.cancel()
+      self._pairing = nil
+    }
+    catch {
+      self._pairing = Pairing.begin(
+        self.tv.host,
+        self._identity,
+        self._client_name,
+        self.tv.get('pairing_port'),
+      )
+    } as error {
+      self._pairing = nil
+      self.emit({ event: 'pairing', stage: 'failed', message: error.message })
+      return
+    }
+    self.emit({ event: 'pairing', stage: 'code', message: '' })
+  }
+
+  _finish_pairing(code: string) {
+    if self._pairing == nil {
+      self.emit({
+        event: 'pairing',
+        stage: 'failed',
+        message: 'Pairing had not started. Ask the TV for a new code.',
+      })
+      return
+    }
+    var pairing = self._pairing
+    catch {
+      pairing.finish(code)
+    } as error {
+      if instance_of(error, WrongCodeError) and error.status == nil {
+        # The code was checked here and never sent, so the TV is
+        # still waiting and the same pairing can take another try.
+        self.emit({
+          event: 'pairing',
+          stage: 'wrong_code',
+          message: error.message,
+        })
+        return
+      }
+      self._pairing = nil
+      self.emit({ event: 'pairing', stage: 'failed', message: error.message })
+      return
+    }
+    self._pairing = nil
+    self.emit({ event: 'pairing', stage: 'done', message: '' })
+    self.emit({ event: 'paired' })
+    self._connect()
+  }
+
+  stop() {
+    if self._pairing != nil {
+      self._pairing.cancel()
+    }
+    if self._session != nil {
+      self._session.close()
+    }
+  }
+}
+
+# How often a Roku TV is asked whether it is on and what it shows.
+var _ROKU_REFRESH = 5
+
+/**
+ * Roku TVs.
+ */
+class RokuController < Controller {
+  var _roku
+  var _next_refresh = 0
+  var _apps_sent = false
+
+  @new(tv: dict, emit: function) {
+    parent(tv, emit)
+    self._roku = RokuTv(tv.host, tv.get('port'))
+  }
+
+  start() {
+    self.set_status('connecting')
+    self._refresh()
+  }
+
+  _refresh() {
+    self._next_refresh = time() + _ROKU_REFRESH
+    catch {
+      var info = self._roku.device_info()
+      self.set_status('connected')
+      self.emit({
+        event: 'info',
+        name: info.name,
+        model: info.model,
+        vendor: info.vendor,
+      })
+      self.emit({ event: 'power', on: info.power_on })
+      self.emit({ event: 'app', app: self._roku.active_app() or 'Home' })
+    } as error {
+      self.set_status('offline', error.message)
+      return
+    }
+    if !self._apps_sent {
+      self._send_apps()
+    }
+  }
+
+  _send_apps() {
+    catch {
+      var apps = self._roku.apps().filter(@(app) => app.kind == 'appl')
+      for app in apps {
+        app['icon'] = self._roku.icon(app.id)
+      }
+      self.emit({ event: 'apps', apps })
+      self._apps_sent = true
+    }
+  }
+
+  tick() {
+    if time() >= self._next_refresh {
+      self._refresh()
+    }
+  }
+
+  _press(code: string) {
+    catch {
+      self._roku.press(code)
+    } as error {
+      self.set_status('offline', error.message)
+      self.emit({ event: 'notice', message: error.message })
+      return
+    }
+    if self.status() != 'connected' {
+      self._refresh()
+    }
+  }
+
+  handle(command: dict) {
+    using command.op {
+      when 'key' {
+        var code = self.code_for(command.key)
+        if code != nil {
+          self._press(code)
+          if command.key == 'POWER' {
+            # Give the TV a moment to change, then report its new state.
+            self._next_refresh = time() + 1.5
+          }
+        }
+      }
+      when 'code' {
+        self._press(command.code)
+      }
+      when 'launch' {
+        catch {
+          self._roku.launch(command.app)
+          self._next_refresh = time() + 1.5
+        } as error {
+          self.emit({ event: 'notice', message: error.message })
+        }
+      }
+      when 'text' {
+        catch {
+          self._roku.type_text(command.text)
+        } as error {
+          self.emit({ event: 'notice', message: error.message })
+        }
+      }
+      when 'reconnect' {
+        self._refresh()
+      }
+    }
+  }
+
+  stop() {
+    self._roku.close()
+  }
+}
+
+/**
+ * TCL smart TVs from before Android TV and Roku TV.
+ */
+class ClassicController < Controller {
+  var _set
+
+  @new(tv: dict, emit: function) {
+    parent(tv, emit)
+    self._set = ClassicTv(tv.host, tv.get('port'))
+  }
+
+  start() {
+    self._connect()
+  }
+
+  _connect() {
+    self.set_status('connecting')
+    catch {
+      self._set.connect()
+    } as error {
+      self.set_status('offline', error.message)
+      return
+    }
+    self.set_status('connected')
+  }
+
+  tick() {
+    if self.status() == 'offline' {
+      if self.attempt_due() {
+        self._connect()
+      }
+    } else if self.attempt_due() and !self._set.is_connected() {
+      # The TV closes idle connections, and opening the next one only
+      # when a key needs it keeps the status honest without a reconnect
+      # loop.
+      catch {
+        self._set.connect()
+      } as error {
+        self.set_status('offline', error.message)
+      }
+    }
+  }
+
+  _press(code: string) {
+    catch {
+      self._set.press(code)
+    } as error {
+      self.set_status('offline', error.message)
+      self.emit({ event: 'notice', message: error.message })
+      return
+    }
+    self.set_status('connected')
+  }
+
+  handle(command: dict) {
+    using command.op {
+      when 'key' {
+        var code = self.code_for(command.key)
+        if code != nil {
+          self._press(code)
+        }
+      }
+      when 'code', 'launch' {
+        self._press(command.get('code') or command.get('app'))
+      }
+      when 'reconnect' {
+        self._connect()
+      }
+    }
+  }
+
+  stop() {
+    self._set.close()
+  }
+}
+
+/**
+ * The controller for a TV's protocol.
+ *
+ * @param dict setup: `{ tv, identity, client_name }`
+ * @param function emit: called with each event
+ * @returns Controller
+ * @throws ValueError When the TV's protocol is unknown
+ */
+def controller_for(setup: dict, emit: function) {
+  var tv = setup.tv
+  using tv.protocol {
+    when PROTOCOLS.ANDROID_TV {
+      return AndroidTvController(
+        tv,
+        emit,
+        setup.get('identity'),
+        setup.client_name,
+      )
+    }
+    when PROTOCOLS.ROKU {
+      return RokuController(tv, emit)
+    }
+    when PROTOCOLS.CLASSIC {
+      return ClassicController(tv, emit)
+    }
+  }
+  raise ValueError('unknown protocol "${tv.protocol}"')
+}

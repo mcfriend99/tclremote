@@ -1,0 +1,108 @@
+/**
+ * @module storage
+ *
+ * What the app keeps between runs: the TVs it knows, which one was used
+ * last, and the certificate Android TV sets were paired with. It lives
+ * in `~/Library/Application Support/TCL Remote`, or wherever
+ * `TCL_REMOTE_HOME` points.
+ */
+
+import json
+import os
+
+var _FOLDER = 'TCL Remote'
+
+/**
+ * The folder the app's files live in, made if it is missing.
+ *
+ * @returns string
+ */
+def data_dir() {
+  var override = os.get_env('TCL_REMOTE_HOME')
+  var path = override != nil and override != ''
+      ? override
+      : os.join_paths(os.home_dir(), 'Library', 'Application Support', _FOLDER)
+  if !os.dir_exists(path) {
+    os.create_dir(path, 0c700, true)
+  }
+  return path
+}
+
+def _path(name: string) {
+  return os.join_paths(data_dir(), name)
+}
+
+def _read(name: string, fallback) {
+  var target = file(_path(name))
+  if !target.exists() {
+    return fallback
+  }
+  var value = fallback
+  catch {
+    value = json.decode(target.read())
+  }
+  return value == nil ? fallback : value
+}
+
+def _write(name: string, value) {
+  # Written beside the real file and renamed over it, so a crash part
+  # way through never leaves half a file behind.
+  var path = _path(name)
+  var staging = path + '.tmp'
+  file(staging, 'w').write(json.encode(value))
+  os.rename(staging, path)
+}
+
+/**
+ * The saved settings: the TVs and the last one used.
+ *
+ * @returns dict `{ tvs, current }`
+ */
+def load_state() {
+  var state = _read('state.json', {})
+  if !is_dict(state) {
+    state = {}
+  }
+  var tvs = state.get('tvs', [])
+  return {
+    tvs: is_list(tvs)
+        ? tvs.filter(@(tv) => is_dict(tv) and tv.get('host') != nil)
+        : [],
+    current: state.get('current'),
+  }
+}
+
+/**
+ * Saves the TVs and the last one used.
+ *
+ * @param list tvs
+ * @param ?string current: the id of the TV in use
+ */
+def save_state(tvs: list, current: ?string) {
+  _write('state.json', { tvs, current })
+}
+
+/**
+ * The saved certificate for Android TV sets, or `nil` before the first
+ * pairing.
+ *
+ * @returns ?dict `{ certificate, key }`
+ */
+def load_identity() {
+  var identity = _read('identity.json', nil)
+  if !is_dict(identity) or identity.get('certificate') == nil {
+    return nil
+  }
+  return identity
+}
+
+/**
+ * Saves the certificate, readable only by this user, as it holds the
+ * private key.
+ *
+ * @param dict identity: `{ certificate, key }`
+ */
+def save_identity(identity: dict) {
+  _write('identity.json', identity)
+  os.chmod(_path('identity.json'), 0c600)
+}

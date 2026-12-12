@@ -1,0 +1,23 @@
+/**
+ * @module app
+ *
+ * A remote control for TCL smart TVs on the same network as this Mac:
+ * Google TV and Android TV sets, Roku TVs, and earlier TCL smart TVs.
+ */
+
+import isolate
+import zug { run_app }
+
+import @.ui.app { RemoteApp }
+
+/**
+ * Runs the remote.
+ */
+def main() {
+  # Each connected TV keeps a worker busy, and a network scan probes
+  # hundreds of addresses at once, all blocking in their waits, so the
+  # pool is sized for that rather than for the number of cores. This
+  # has to happen before anything is spawned.
+  isolate.configure(128)
+  run_app(RemoteApp())
+}

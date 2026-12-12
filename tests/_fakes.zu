@@ -1,0 +1,334 @@
+# Stand-in TVs for the tests: each listens on a free local port, sends
+# that port back over `ready`, and reports what it was sent on `events`.
+
+import crypto
+import hash
+import net
+import net.tls
+import os
+
+import ..app.protocols.androidtv.identity as identities
+import ..app.protocols.androidtv.messages
+import ..app.support.encoding { to_hex }
+import ..app.support.protobuf as pb
+
+def _listen() {
+  var listener = net.TcpStream()
+  listener.bind('127.0.0.1:0')
+  return listener
+}
+
+def _accept_tls(listener, server) {
+  var acceptor = net.Acceptor(listener, 50)
+  var client = nil
+  var deadline = time() + 15
+  while client == nil and time() < deadline {
+    client = acceptor.next()
+  }
+  if client == nil {
+    return nil
+  }
+  client.set_read_timeout(5000)
+  var config = tls.TlsConfig()
+  config.set_cert_chain(server.certificate_pem, server.key_pem)
+  return tls.TlsStream.accept(client, config)
+}
+
+# Reads one framed message, keeping any extra bytes in `state.buffer`.
+def _read_message(stream, state) {
+  while true {
+    var parts = pb.unframe(state.buffer)
+    if !parts.messages.is_empty() {
+      var first = parts.messages[0]
+      var rest = bytes(0)
+      iter var i = 1; i < parts.messages.length(); i++ {
+        rest.extend(pb.frame(parts.messages[i]))
+      }
+      rest.extend(parts.rest)
+      state['buffer'] = rest
+      return pb.decode(first)
+    }
+    var chunk = nil
+    catch {
+      chunk = stream.read(4096)
+    }
+    if chunk == nil or chunk.length() == 0 {
+      return nil
+    }
+    state.buffer.extend(chunk)
+  }
+}
+
+def _send(stream, writer) {
+  stream.write_all(pb.frame(writer.to_bytes()))
+}
+
+def _pairing_reply(status, field, inner) {
+  return pb.Writer().int(1, 2).int(2, status).message(field, inner)
+}
+
+# An Android TV's pairing port. Once the remote has configured the
+# exchange, the code the TV would show goes out on `events` as
+# `{ code }`, and the secret it gets back is checked against it.
+def android_pairing(ready, events, server_dict, client_key) {
+  var server = identities.Identity.from_dict(server_dict)
+  var listener = _listen()
+  ready.send(listener.local_address().port())
+  var stream = _accept_tls(listener, server)
+  var state = { buffer: bytes(0) }
+
+  var request = _read_message(stream, state)
+  events.send({ step: 'request', name: request.message(10).string(2) })
+  _send(stream, _pairing_reply(200, 11, pb.Writer().string(1, 'Fake TV')))
+
+  var options = _read_message(stream, state)
+  events.send({ step: 'options', has: options.has(20) })
+  _send(
+    stream,
+    _pairing_reply(
+      200,
+      20,
+      pb.Writer().message(1, pb.Writer().int(1, 3).int(2, 6)).int(3, 1),
+    ),
+  )
+
+  var configuration = _read_message(stream, state)
+  events.send({ step: 'configuration', has: configuration.has(30) })
+  _send(stream, _pairing_reply(200, 31, pb.Writer()))
+
+  var nonce = crypto.random_bytes(2)
+  var server_key = server.public_key()
+  var input = bytes(0)
+  input.extend(client_key.modulus)
+  input.extend(client_key.exponent)
+  input.extend(server_key.modulus)
+  input.extend(server_key.exponent)
+  input.extend(nonce)
+  var expected = hash.sha256(input, true)
+  events.send({
+    code: to_hex(bytes([expected[0]])) + to_hex(nonce),
+  })
+
+  var secret = _read_message(stream, state)
+  if secret == nil {
+    stream.close()
+    listener.close()
+    return
+  }
+  var sent = secret.message(40).raw(1)
+  var good = sent == expected
+  events.send({ step: 'secret', good })
+  _send(stream, _pairing_reply(good ? 200 : 402, 41, pb.Writer().raw(1, sent)))
+  os.sleep(0.2)
+  stream.close()
+  listener.close()
+}
+
+# An Android TV's remote port. With `paired` false it ends the session
+# straight after the handshake, as a TV does with a remote it does not
+# know. Otherwise it runs one session: configuration, an
+# activation, a ping, its state, and then every key it is sent, which
+# go out on `events` until the remote disconnects.
+def android_remote(ready, events, server_dict, paired) {
+  var server = identities.Identity.from_dict(server_dict)
+  var listener = _listen()
+  ready.send(listener.local_address().port())
+  var stream = _accept_tls(listener, server)
+  if stream == nil {
+    listener.close()
+    return
+  }
+  if !paired {
+    stream.close()
+    listener.close()
+    return
+  }
+
+  var state = { buffer: bytes(0) }
+  var info = pb.Writer().string(1, '65C845').string(2, 'TCL').string(6, '11')
+  _send(
+    stream,
+    pb.Writer().message(1, pb.Writer().int(1, 622).message(2, info)),
+  )
+  var configure = _read_message(stream, state)
+  events.send({
+    step: 'configure',
+    features: configure.message(1).int(1),
+    package: configure.message(1).message(2).string(5),
+  })
+
+  _send(stream, pb.Writer().message(2, pb.Writer().int(1, 622)))
+  var active = _read_message(stream, state)
+  events.send({ step: 'set_active', active: active.message(2).int(1) })
+
+  _send(stream, pb.Writer().message(8, pb.Writer().int(1, 99).int(2, 1)))
+  var pong = _read_message(stream, state)
+  events.send({ step: 'ping', value: pong.message(9).int(1) })
+
+  _send(stream, pb.Writer().message(40, pb.Writer().bool(1, true)))
+  _send(
+    stream,
+    pb.Writer().message(50, pb.Writer().int(6, 100).int(7, 12).bool(8, false)),
+  )
+  _send(
+    stream,
+    pb.Writer().message(
+      20,
+      pb.Writer()
+          .message(1, pb.Writer().int(1, 4).string(12, 'com.netflix.ninja'))
+          .message(2, pb.Writer().int(1, 9)),
+    ),
+  )
+
+  while true {
+    var message = _read_message(stream, state)
+    if message == nil {
+      break
+    }
+    if message.has(10) {
+      var inject = message.message(10)
+      events.send({
+        step: 'key',
+        code: inject.int(1),
+        direction: inject.int(2),
+      })
+    } else if message.has(90) {
+      events.send({ step: 'launch', link: message.message(90).string(1) })
+    } else if message.has(21) {
+      var edit = message.message(21)
+      events.send({
+        step: 'text',
+        ime: edit.int(1),
+        field: edit.int(2),
+        text: edit.message(3).message(2).string(3),
+      })
+    }
+  }
+  stream.close()
+  listener.close()
+  events.send({ step: 'closed' })
+}
+
+var _DEVICE_INFO = '<?xml version="1.0" encoding="UTF-8" ?>
+<device-info>
+  <udn>28001240-0000-1000-8000-d4e22f5a2c3e</udn>
+  <serial-number>X00000ABCDEF</serial-number>
+  <vendor-name>TCL</vendor-name>
+  <model-name>55R635</model-name>
+  <friendly-model-name>TCL•Roku TV</friendly-model-name>
+  <user-device-name>Living Room</user-device-name>
+  <is-tv>true</is-tv>
+  <power-mode>PowerOn</power-mode>
+</device-info>'
+
+var _APPS = '<?xml version="1.0" encoding="UTF-8" ?>
+<apps>
+  <app id="tvinput.hdmi1" type="tvin" version="1.0.0">HDMI 1</app>
+  <app id="12" type="appl" version="5.1.1">Netflix</app>
+  <app id="837" type="appl" version="2.21">YouTube &amp; Shorts</app>
+</apps>'
+
+def _http_reply(socket, status, body, content_type) {
+  var data = is_bytes(body) ? body : body.to_bytes()
+  var head = 'HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\n' +
+      'Content-Length: ${data.length()}\r\nConnection: close\r\n\r\n'
+  var out = head.to_bytes()
+  out.extend(data)
+  socket.write_all(out)
+}
+
+# A Roku TV's control port. Presses and launches go out on `events`,
+# and it stops after `seconds`.
+def roku(ready, events, seconds) {
+  var listener = _listen()
+  ready.send(listener.local_address().port())
+  var acceptor = net.Acceptor(listener, 50)
+  var deadline = time() + seconds
+  while time() < deadline {
+    var client = acceptor.next()
+    if client == nil {
+      continue
+    }
+    client.set_read_timeout(2000)
+    var request = bytes(0)
+    catch {
+      while request.to_string().index_of('\r\n\r\n') < 0 {
+        var chunk = client.read(4096)
+        if chunk.length() == 0 {
+          break
+        }
+        request.extend(chunk)
+      }
+    }
+    var line = request.to_string().split('\r\n')[0].split(' ')
+    if line.length() < 2 {
+      client.close()
+      continue
+    }
+    var method = line[0]
+    var path = line[1]
+    if method == 'GET' and path == '/query/device-info' {
+      _http_reply(client, '200 OK', _DEVICE_INFO, 'text/xml')
+    } else if method == 'GET' and path == '/query/apps' {
+      _http_reply(client, '200 OK', _APPS, 'text/xml')
+    } else if method == 'GET' and path == '/query/active-app' {
+      _http_reply(
+        client,
+        '200 OK',
+        '<active-app><app id="12">Netflix</app></active-app>',
+        'text/xml',
+      )
+    } else if method == 'GET' and path.starts_with('/query/icon/') {
+      _http_reply(
+        client,
+        '200 OK',
+        bytes([0x89, 0x50, 0x4e, 0x47]),
+        'image/png',
+      )
+    } else if method == 'POST' and path.starts_with('/keypress/') {
+      events.send({ step: 'keypress', key: path[10, path.length()] })
+      _http_reply(client, '200 OK', '', 'text/plain')
+    } else if method == 'POST' and path.starts_with('/launch/') {
+      events.send({ step: 'launch', app: path[8, path.length()] })
+      _http_reply(client, '200 OK', '', 'text/plain')
+    } else {
+      _http_reply(client, '404 Not Found', '', 'text/plain')
+    }
+    client.close()
+  }
+  listener.close()
+}
+
+# An earlier TCL TV's port 4123: every key code it is sent goes out on
+# `events`, until `seconds` have passed.
+def classic(ready, events, seconds) {
+  var listener = _listen()
+  ready.send(listener.local_address().port())
+  var acceptor = net.Acceptor(listener, 50)
+  var deadline = time() + seconds
+  var clients = []
+  while time() < deadline {
+    var client = acceptor.next()
+    if client != nil {
+      client.set_non_blocking(true)
+      clients.append(client)
+    }
+    for socket in clients {
+      var data = nil
+      catch {
+        data = socket.try_read(4096)
+      }
+      if data != nil and data.length() > 0 {
+        var text = data.to_string()
+        var found = text.matches('/keyCode="([A-Z0-9_]+)"/')
+        for code in found.get(1, []) {
+          events.send({ step: 'key', code, raw: text })
+        }
+      }
+    }
+  }
+  for socket in clients {
+    socket.close()
+  }
+  listener.close()
+}

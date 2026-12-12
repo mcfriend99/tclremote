@@ -1,0 +1,620 @@
+/**
+ * @module app
+ *
+ * The application: its window, the TV picker, the remote, the menus and
+ * the keyboard shortcuts, and what is saved between runs.
+ */
+
+import os
+import zug { * }
+
+import ..storage
+import ..tv.device { merge_tv, summary }
+import ..tv.keys { PROTOCOLS }
+import .discovery_dialog { DiscoveryDialog }
+import .link { TvLink }
+import .pairing_dialog { PairingDialog }
+import .remote { RemotePanel }
+
+var _muted = TextStyle({ size: 11, color: Color.system('secondary_label') })
+
+/**
+ * Keys on the Mac's keyboard and the remote buttons they press.
+ *
+ * @type dict
+ */
+var SHORTCUTS = {
+  up: 'UP',
+  down: 'DOWN',
+  left: 'LEFT',
+  right: 'RIGHT',
+  enter: 'OK',
+  backspace: 'BACK',
+  escape: 'BACK',
+  h: 'HOME',
+  space: 'PLAY_PAUSE',
+  '=': 'VOLUME_UP',
+  '+': 'VOLUME_UP',
+  '-': 'VOLUME_DOWN',
+  m: 'MUTE',
+  page_up: 'CHANNEL_UP',
+  page_down: 'CHANNEL_DOWN',
+  i: 'INFO',
+  ',': 'REWIND',
+  '.': 'FAST_FORWARD',
+}
+
+/**
+ * The saved state, read and written through `storage`. Tests pass a
+ * stand-in with the same four functions.
+ *
+ * @type dict
+ */
+var DEFAULT_STORE = {
+  load_state: storage.load_state,
+  save_state: storage.save_state,
+  load_identity: storage.load_identity,
+  save_identity: storage.save_identity,
+}
+
+def _client_name() {
+  var host = ''
+  catch {
+    host = os.hostname()
+  }
+  host = host.replace('/\.local$/', '')
+  return host.is_empty() ? 'TCL Remote' : 'TCL Remote (${host})'
+}
+
+/**
+ * The whole application.
+ */
+class RemoteApp < StatefulWidget {
+  /**
+   * @type dict
+   */
+  var store
+
+  /**
+   * Makes a TV's worker, or `nil` for the real one.
+   * @type ?function
+   */
+  var starter
+
+  /**
+   * Options for the discovery sheet, to replace the network in tests.
+   * @type ?dict
+   */
+  var discovery_options
+
+  /**
+   * @param ?dict options: `store`, `starter` and `discovery_options`
+   */
+  @new(options: ?dict) {
+    var o = options == nil ? {} : options
+    self.store = o.get('store', DEFAULT_STORE)
+    self.starter = o.get('starter')
+    self.discovery_options = o.get('discovery_options')
+  }
+
+  create_state() {
+    return RemoteAppState()
+  }
+}
+
+class RemoteAppState < State {
+  var tvs = []
+  var current
+  var link
+  var identity
+  var client_name = ''
+  var dialog_open = false
+  var _asked_to_pair = []
+
+  init_state() {
+    var store = self.widget.store
+    var saved = store['load_state']()
+    self.tvs = saved.tvs
+    self.identity = store['load_identity']()
+    self.client_name = _client_name()
+    var current = saved.current
+    if self.tv_by_id(current) == nil and !self.tvs.is_empty() {
+      current = self.tvs[0].id
+    }
+    self.open_tv(current)
+  }
+
+  dispose() {
+    if self.link != nil {
+      self.link.close()
+    }
+  }
+
+  tv_by_id(id) {
+    for tv in self.tvs {
+      if tv.id == id {
+        return tv
+      }
+    }
+    return nil
+  }
+
+  save() {
+    self.widget.store['save_state'](self.tvs, self.current)
+  }
+
+  # Connects to the TV with `id`, closing the link to the previous one.
+  open_tv(id) {
+    if self.link != nil {
+      self.link.close()
+      self.link = nil
+    }
+    self.current = id
+    var tv = self.tv_by_id(id)
+    if tv == nil {
+      return
+    }
+    self.link = TvLink(
+      tv,
+      { identity: self.identity, client_name: self.client_name },
+      @(event) {
+        self.on_link_change(tv.id, event)
+      },
+      self.widget.starter,
+    )
+    self.link.add_listener(@{
+      self.on_link_update()
+    })
+  }
+
+  update_tv(id, change: function) {
+    self.tvs = self.tvs.map(@(tv) => tv.id == id ? change(tv.clone()) : tv)
+    if self.link != nil and self.link.tv.id == id {
+      self.link.tv = self.tv_by_id(id)
+    }
+    self.save()
+  }
+
+  on_link_change(id, event: dict) {
+    using event.event {
+      when 'identity' {
+        self.identity = event.identity
+        self.widget.store['save_identity'](event.identity)
+      }
+      when 'paired' {
+        self.update_tv(id, @(tv) {
+          tv['paired'] = true
+          return tv
+        })
+      }
+      when 'info' {
+        self.update_tv(id, @(tv) {
+          if tv.get('model', '') == '' and event.get('model', '') != '' {
+            tv['model'] = event.model
+          }
+          if tv.get('vendor', '') == '' and event.get('vendor', '') != '' {
+            tv['vendor'] = event.vendor
+          }
+          if tv.protocol == PROTOCOLS.ROKU and event.get('name', '') != '' {
+            tv['name'] = event.name
+          }
+          return tv
+        })
+      }
+    }
+  }
+
+  on_link_update() {
+    if !self.mounted() {
+      return
+    }
+    var link = self.link
+    # Pairing is the only way forward for a TV that does not know this
+    # Mac, so the sheet opens by itself, once for each TV.
+    if link != nil and
+        link.status == 'needs_pairing' and
+        !self.dialog_open and
+        !self._asked_to_pair.contains(link.tv.id) {
+      self._asked_to_pair.append(link.tv.id)
+      self.pair()
+    }
+    self.set_state(@{})
+  }
+
+  add_tv(tv: dict) {
+    var existing = nil
+    for saved in self.tvs {
+      if saved.id == tv.id or
+          (saved.host == tv.host and saved.protocol == tv.protocol) {
+        existing = saved
+      }
+    }
+    self.set_state(@{
+      if existing != nil {
+        self.update_tv(existing.id, @(saved) => merge_tv(saved, tv))
+        self.open_tv(existing.id)
+      } else {
+        self.tvs.append(tv)
+        self.open_tv(tv.id)
+      }
+      self.save()
+    })
+  }
+
+  forget_current() {
+    var tv = self.tv_by_id(self.current)
+    if tv == nil {
+      return
+    }
+    show_alert(nil, {
+      title: 'Forget “${tv.name}”?',
+      message: 'It leaves the list until you find it again.',
+      style: AlertStyle.WARNING,
+      buttons: ['Forget', 'Cancel'],
+    }).then(@(answer) {
+      if answer.button == 0 {
+        self.set_state(@{
+          self.tvs = self.tvs.filter(@(entry) => entry.id != tv.id)
+          self.open_tv(self.tvs.is_empty() ? nil : self.tvs[0].id)
+          self.save()
+        })
+      }
+    })
+  }
+
+  find_tvs() {
+    if self.dialog_open {
+      return
+    }
+    self.dialog_open = true
+    var known = self.tvs.map(@(tv) => tv.id)
+    var options = self.widget.discovery_options
+    show_dialog(
+      nil,
+      @(close) => DiscoveryDialog(
+        close,
+        @(tv) {
+          self.add_tv(tv)
+        },
+        known,
+        options,
+      ),
+    ).always(@{
+      self.dialog_open = false
+    })
+  }
+
+  pair() {
+    if self.link == nil or
+        self.link.tv.protocol != PROTOCOLS.ANDROID_TV or
+        self.dialog_open {
+      return
+    }
+    self.dialog_open = true
+    var link = self.link
+    show_dialog(nil, @(close) => PairingDialog(link, close)).always(@{
+      self.dialog_open = false
+    })
+  }
+
+  press(key_id: string) {
+    if self.link != nil {
+      self.link.press(key_id)
+    }
+  }
+
+  on_key(event) {
+    # Keys with Command, Control or Option belong to the menus.
+    if self.link == nil or
+        event.has_modifier('cmd') or
+        event.has_modifier('ctrl') or
+        event.has_modifier('alt') {
+      return false
+    }
+    if event.characters.length() == 1 and event.characters.is_number() {
+      self.press('DIGIT_${event.characters}')
+      return true
+    }
+    var target = SHORTCUTS.get(event.key) or SHORTCUTS.get(event.characters)
+    if target == nil {
+      return false
+    }
+    self.press(target)
+    return true
+  }
+
+  header(context) {
+    var picker = nil
+    if self.tvs.is_empty() {
+      picker = Text('No TV', {
+        style: TextStyle({ weight: FontWeight.SEMIBOLD }),
+      })
+    } else {
+      picker = Dropdown(
+        self.tvs.map(@(tv) => DropdownItem(tv.id, tv.name)),
+        self.current,
+        {
+          on_changed: @(id) {
+            self.set_state(@{
+              self.open_tv(id)
+              self.save()
+            })
+          },
+          accessibility_identifier: 'tv-picker',
+        },
+      )
+    }
+    return Row(
+      [
+        Expanded(picker),
+        Button('Find TVs…', {
+          on_pressed: @{
+            self.find_tvs()
+          },
+          accessibility_identifier: 'find-tvs',
+        }),
+      ],
+      { spacing: 8 },
+    )
+  }
+
+  status_bar() {
+    var link = self.link
+    var dot = Color.system('orange')
+    var text = ''
+    var action = nil
+
+    using link.status {
+      when 'connected' {
+        dot = Color.system('green')
+        text = link.power == false ? 'Connected · screen off' : 'Connected'
+      }
+      when 'connecting' {
+        dot = Color.system('yellow')
+        text = 'Connecting…'
+      }
+      when 'needs_pairing' {
+        dot = Color.system('blue')
+        text = 'This TV needs to be paired with this Mac.'
+        action = Button('Pair…', {
+          size: ControlSize.SMALL,
+          on_pressed: @{
+            self.pair()
+          },
+          accessibility_identifier: 'pair',
+        })
+      }
+      default {
+        text = link.message.is_empty()
+            ? 'Cannot reach the TV.'
+            : 'Cannot reach the TV: ${link.message}'
+        action = Button('Retry', {
+          size: ControlSize.SMALL,
+          on_pressed: @{
+            link.reconnect()
+          },
+          accessibility_identifier: 'retry',
+        })
+      }
+    }
+
+    var children = [
+      Box({ width: 8, height: 8, radius: 4, color: dot }),
+      Expanded(
+        Text(text, {
+          style: _muted,
+          max_lines: 2,
+          overflow: TextOverflow.ELLIPSIS,
+          accessibility_identifier: 'status',
+        }),
+      ),
+    ]
+    if action != nil {
+      children.append(action)
+    }
+    return Column(
+      [
+        Text(summary(link.tv), {
+          style: _muted,
+          max_lines: 1,
+          overflow: TextOverflow.ELLIPSIS,
+        }),
+        Row(children, { spacing: 6 }),
+      ],
+      { spacing: 4, align_items: AlignItems.STRETCH },
+    )
+  }
+
+  footer() {
+    var link = self.link
+    var parts = []
+    if !link.notice.is_empty() {
+      return Text(link.notice, {
+        style: TextStyle({ size: 11, color: Color.system('orange') }),
+        accessibility_identifier: 'notice',
+      })
+    }
+    if link.volume != nil {
+      var volume = link.volume
+      parts.append(
+        Row(
+          [
+            Icon(volume.muted ? 'speaker.slash.fill' : 'speaker.wave.2.fill', {
+              size: 11,
+              color: Color.system('secondary_label'),
+            }),
+            Box({
+              width: 90,
+              child: LevelIndicator(volume.level, {
+                min: 0,
+                max: volume.max == 0 ? 100 : volume.max,
+              }),
+            }),
+            Text('${volume.level}', { style: _muted }),
+          ],
+          { spacing: 6, shrink_wrap: true },
+        ),
+      )
+    }
+    if !link.app.is_empty() {
+      parts.append(Spacer())
+      parts.append(
+        Text(link.app, {
+          style: _muted,
+          max_lines: 1,
+          overflow: TextOverflow.ELLIPSIS,
+        }),
+      )
+    }
+    if parts.is_empty() {
+      return Text(
+        'Keys: arrows, Return for OK, Delete for Back, H for Home, Space to play, + and − for volume.',
+        { style: _muted, max_lines: 2 },
+      )
+    }
+    return Row(parts, { spacing: 8 })
+  }
+
+  empty_state() {
+    return Center(
+      Box({
+        width: 300,
+        child: Column(
+          [
+            Icon('tv', { size: 44, color: Color.system('secondary_label') }),
+            Text('No TV yet', {
+              style: TextStyle({ size: 17, weight: FontWeight.SEMIBOLD }),
+            }),
+            Text(
+              'Turn the TV on and make sure it is on the same network as this Mac, then find it.',
+              { style: _muted, align: TextAlign.CENTER },
+            ),
+            Button('Find TVs…', {
+              role: ButtonRole.PRIMARY,
+              on_pressed: @{
+                self.find_tvs()
+              },
+              accessibility_identifier: 'find-tvs-empty',
+            }),
+          ],
+          { spacing: 10, shrink_wrap: true },
+        ),
+      }),
+    )
+  }
+
+  content(context) {
+    if self.link == nil {
+      return Padding(
+        EdgeInsets.all(16),
+        Column(
+          [self.header(context), Expanded(self.empty_state())],
+          { spacing: 12 },
+        ),
+      )
+    }
+    var link = self.link
+    var remote = Observer(
+      link,
+      @(context) => Column(
+        [
+          self.status_bar(),
+          RemotePanel(link, { key: ValueKey(link.tv.id) }),
+          self.footer(),
+        ],
+        { spacing: 14, align_items: AlignItems.STRETCH, shrink_wrap: true },
+      ),
+    )
+    return KeyListener(
+      Column(
+        [
+          Padding(
+            EdgeInsets.only({ left: 16, right: 16, top: 16 }),
+            self.header(context),
+          ),
+          Expanded(ScrollView(Padding(EdgeInsets.all(16), remote))),
+        ],
+        { spacing: 4, align_items: AlignItems.STRETCH },
+      ),
+      { on_key: @(event) => self.on_key(event) },
+    )
+  }
+
+  menus() {
+    var has_tv = self.link != nil
+    var android = has_tv and self.link.tv.protocol == PROTOCOLS.ANDROID_TV
+    return MenuBar([
+      Menu('TV', [
+        MenuItem('Find TVs…', {
+          shortcut: 'cmd+f',
+          on_selected: @{
+            self.find_tvs()
+          },
+        }),
+        MenuItem('Reconnect', {
+          shortcut: 'cmd+r',
+          enabled: has_tv,
+          on_selected: @{
+            self.link.reconnect()
+          },
+        }),
+        MenuItem('Pair with This TV…', {
+          enabled: android,
+          on_selected: @{
+            self.pair()
+          },
+        }),
+        MenuItem.separator(),
+        MenuItem('Forget This TV…', {
+          enabled: has_tv,
+          on_selected: @{
+            self.forget_current()
+          },
+        }),
+      ]),
+      Menu('Remote', [
+        MenuItem('Power', {
+          shortcut: 'cmd+shift+p',
+          enabled: has_tv,
+          on_selected: @{
+            self.press('POWER')
+          },
+        }),
+        MenuItem('Home', {
+          shortcut: 'cmd+shift+h',
+          enabled: has_tv,
+          on_selected: @{
+            self.press('HOME')
+          },
+        }),
+        MenuItem('Back', {
+          shortcut: 'cmd+[',
+          enabled: has_tv,
+          on_selected: @{
+            self.press('BACK')
+          },
+        }),
+        MenuItem('Mute', {
+          shortcut: 'cmd+shift+m',
+          enabled: has_tv,
+          on_selected: @{
+            self.press('MUTE')
+          },
+        }),
+      ]),
+    ])
+  }
+
+  build(context) {
+    return App({
+      title: 'TCL Remote',
+      menu_bar: self.menus(),
+      windows: [
+        Window('TCL Remote', self.content(context), {
+          size: Size(390, 840),
+          min_size: Size(360, 480),
+        }),
+      ],
+    })
+  }
+}

@@ -1,0 +1,297 @@
+/**
+ * @module keys
+ *
+ * Every button the remote has, and what each kind of TV calls it.
+ *
+ * TCL sells three kinds of smart TV, and each speaks its own protocol:
+ *
+ * | Kind | Protocol | Codes |
+ * | - | - | - |
+ * | Google TV and Android TV | Android TV Remote v2 | Android key codes |
+ * | Roku TV | Roku External Control | key names such as `Home` |
+ * | Earlier TCL smart TVs | TCL's remote protocol on port 4123 | names such as `TR_KEY_HOME` |
+ *
+ * A button a kind of TV has no code for is left out of its entry, and
+ * the remote shows it disabled for that TV.
+ */
+
+/**
+ * The protocols, by the name each TV record stores.
+ *
+ * @type dict
+ */
+var PROTOCOLS = { ANDROID_TV: 'androidtv', ROKU: 'roku', CLASSIC: 'classic' }
+
+/**
+ * A button and its code on each protocol.
+ */
+class Key {
+  /**
+   * The name the rest of the app uses, such as `VOLUME_UP`.
+   * @type string
+   */
+  var id = ''
+
+  /**
+   * Words for the button, for tooltips and VoiceOver.
+   * @type string
+   */
+  var label = ''
+
+  /**
+   * An SF Symbol for the button, or `nil` to show `text` instead.
+   * @type ?string
+   */
+  var symbol
+
+  /**
+   * Short text shown on the button when it has no symbol.
+   * @type string
+   */
+  var text = ''
+
+  var _codes
+
+  @new(id: string, label: string, symbol: ?string, text: string, codes: dict) {
+    self.id = id
+    self.label = label
+    self.symbol = symbol
+    self.text = text
+    self._codes = codes
+  }
+
+  /**
+   * This button's code on `protocol`, or `nil` when that kind of TV has
+   * no such button.
+   *
+   * @param string protocol: one of `PROTOCOLS`
+   * @returns any
+   */
+  code(protocol: string) {
+    return self._codes.get(protocol)
+  }
+
+  /**
+   * Whether `protocol` has this button.
+   *
+   * @param string protocol
+   * @returns bool
+   */
+  supports(protocol: string) {
+    return self._codes.get(protocol) != nil
+  }
+}
+
+def _key(id, label, symbol, text, androidtv, roku, classic) {
+  var codes = {}
+  if androidtv != nil {
+    codes[PROTOCOLS.ANDROID_TV] = androidtv
+  }
+  if roku != nil {
+    codes[PROTOCOLS.ROKU] = roku
+  }
+  if classic != nil {
+    codes[PROTOCOLS.CLASSIC] = classic
+  }
+  return Key(id, label, symbol, text, codes)
+}
+
+var _ALL = [
+  _key('POWER', 'Power', 'power', '', 26, 'Power', 'TR_KEY_POWER'),
+  _key(
+    'INPUT',
+    'Input source',
+    'rectangle.connected.to.line.below',
+    '',
+    178,
+    nil,
+    'TR_KEY_SOURCE',
+  ),
+  _key('SETTINGS', 'Settings', 'gearshape', '', 176, nil, 'TR_KEY_MAINMENU'),
+  _key('HOME', 'Home', 'house', '', 3, 'Home', 'TR_KEY_HOME'),
+  _key('BACK', 'Back', 'arrow.uturn.backward', '', 4, 'Back', 'TR_KEY_BACK'),
+  _key('MENU', 'Options', 'line.3.horizontal', '', 82, 'Info', 'TR_KEY_OPTION'),
+  _key('EXIT', 'Exit', 'xmark', '', nil, nil, 'TR_KEY_EXIT'),
+  _key('UP', 'Up', 'chevron.up', '', 19, 'Up', 'TR_KEY_UP'),
+  _key('DOWN', 'Down', 'chevron.down', '', 20, 'Down', 'TR_KEY_DOWN'),
+  _key('LEFT', 'Left', 'chevron.left', '', 21, 'Left', 'TR_KEY_LEFT'),
+  _key('RIGHT', 'Right', 'chevron.right', '', 22, 'Right', 'TR_KEY_RIGHT'),
+  _key('OK', 'OK', nil, 'OK', 23, 'Select', 'TR_KEY_OK'),
+  _key('VOLUME_UP', 'Volume up', 'plus', '', 24, 'VolumeUp', 'TR_KEY_VOL_UP'),
+  _key(
+    'VOLUME_DOWN',
+    'Volume down',
+    'minus',
+    '',
+    25,
+    'VolumeDown',
+    'TR_KEY_VOL_DOWN',
+  ),
+  _key('MUTE', 'Mute', 'speaker.slash', '', 164, 'VolumeMute', 'TR_KEY_MUTE'),
+  _key(
+    'CHANNEL_UP',
+    'Channel up',
+    'chevron.up',
+    '',
+    166,
+    'ChannelUp',
+    'TR_KEY_CH_UP',
+  ),
+  _key(
+    'CHANNEL_DOWN',
+    'Channel down',
+    'chevron.down',
+    '',
+    167,
+    'ChannelDown',
+    'TR_KEY_CH_DOWN',
+  ),
+  _key('INFO', 'Info', 'info.circle', '', 165, 'Info', 'TR_KEY_INFOWINDOW'),
+  _key('GUIDE', 'Guide', 'list.bullet.rectangle', '', 172, nil, 'TR_KEY_GUIDE'),
+  _key(
+    'SEARCH',
+    'Search',
+    'magnifyingglass',
+    '',
+    84,
+    'Search',
+    'TR_KEY_SEARCH',
+  ),
+  _key('ASSISTANT', 'Assistant', 'mic', '', 219, nil, nil),
+  _key(
+    'CAPTIONS',
+    'Subtitles',
+    'captions.bubble',
+    '',
+    175,
+    nil,
+    'TR_KEY_SUBTITLE',
+  ),
+  _key(
+    'PLAY_PAUSE',
+    'Play or pause',
+    'playpause.fill',
+    '',
+    85,
+    'Play',
+    'TR_KEY_PLAYPAUSE',
+  ),
+  _key('STOP', 'Stop', 'stop.fill', '', 86, nil, nil),
+  _key('REWIND', 'Rewind', 'backward.fill', '', 89, 'Rev', 'TR_KEY_REW'),
+  _key(
+    'FAST_FORWARD',
+    'Fast forward',
+    'forward.fill',
+    '',
+    90,
+    'Fwd',
+    'TR_KEY_FF',
+  ),
+  _key(
+    'PREVIOUS',
+    'Previous',
+    'backward.end.fill',
+    '',
+    88,
+    'InstantReplay',
+    'TR_KEY_PREVIOUS',
+  ),
+  _key('NEXT', 'Next', 'forward.end.fill', '', 87, nil, 'TR_KEY_NEXT'),
+  _key('RED', 'Red', nil, '', 183, nil, 'TR_KEY_RED'),
+  _key('GREEN', 'Green', nil, '', 184, nil, 'TR_KEY_GREEN'),
+  _key('YELLOW', 'Yellow', nil, '', 185, nil, 'TR_KEY_YELLOW'),
+  _key('BLUE', 'Blue', nil, '', 186, nil, 'TR_KEY_BLUE'),
+  _key('BACKSPACE', 'Delete', 'delete.left', '', 67, 'Backspace', nil),
+  _key('ENTER', 'Enter', 'return', '', 66, 'Enter', nil),
+]
+
+# Digits are Android key codes 7 to 16, Roku's literal characters and
+# TCL's TR_KEY_0 to TR_KEY_9.
+iter var digit = 0; digit < 10; digit++ {
+  _ALL.append(
+    _key(
+      'DIGIT_${digit}',
+      '${digit}',
+      nil,
+      '${digit}',
+      7 + digit,
+      'Lit_${digit}',
+      'TR_KEY_${digit}',
+    ),
+  )
+}
+
+var _BY_ID = {}
+for entry in _ALL {
+  _BY_ID[entry.id] = entry
+}
+
+/**
+ * The button called `id`.
+ *
+ * @param string id
+ * @returns ?Key the button, or `nil` when there is none of that name
+ */
+def key(id: string) {
+  return _BY_ID.get(id)
+}
+
+/**
+ * Every button.
+ *
+ * @returns list of `Key`
+ */
+def all_keys() {
+  return _ALL
+}
+
+/**
+ * The inputs a Roku TV can switch to directly, as `[label, key]`
+ * pairs. Other kinds of TV show their own input menu instead.
+ *
+ * @type list
+ */
+var ROKU_INPUTS = [
+  ['Live TV', 'InputTuner'],
+  ['HDMI 1', 'InputHDMI1'],
+  ['HDMI 2', 'InputHDMI2'],
+  ['HDMI 3', 'InputHDMI3'],
+  ['HDMI 4', 'InputHDMI4'],
+  ['AV', 'InputAV1'],
+]
+
+/**
+ * Apps an Android TV or Google TV set opens from a link, as
+ * `[name, link]` pairs. The TV starts whichever installed app handles
+ * the link.
+ *
+ * @type list
+ */
+var ANDROID_TV_APPS = [
+  ['YouTube', 'https://www.youtube.com'],
+  ['Netflix', 'https://www.netflix.com/title'],
+  ['Prime Video', 'https://app.primevideo.com'],
+  ['Disney+', 'https://www.disneyplus.com'],
+  ['Max', 'https://play.max.com'],
+  ['Apple TV', 'https://tv.apple.com'],
+  ['Spotify', 'spotify://'],
+  ['Plex', 'plex://'],
+  ['Twitch', 'twitch://home'],
+]
+
+/**
+ * Apps an earlier TCL smart TV opens from a key of its own, as
+ * `[name, key]` pairs.
+ *
+ * @type list
+ */
+var CLASSIC_APPS = [
+  ['YouTube', 'TR_KEY_YOUTUBE'],
+  ['Amazon', 'TR_KEY_AMAZON'],
+  ['Vudu', 'TR_KEY_VUDU'],
+  ['Smart TV', 'TR_KEY_SMARTTV'],
+  ['App store', 'TR_KEY_APPSTORE'],
+  ['All apps', 'TR_KEY_ALLAPP'],
+  ['Media', 'TR_KEY_MEDIA'],
+  ['USB', 'TR_KEY_USB'],
+]

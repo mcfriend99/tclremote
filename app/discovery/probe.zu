@@ -1,0 +1,185 @@
+/**
+ * @module probe
+ *
+ * Asking one address what it is. Each function here stands alone and
+ * takes and returns plain data, so discovery can run many of them at
+ * once, each in an isolate of its own.
+ */
+
+import html
+import http
+import net
+
+import ..protocols.roku { RokuTv }
+import ..tv.device { make_tv }
+import ..tv.keys { PROTOCOLS }
+
+/**
+ * The port each protocol listens on, in the order to try them. Roku
+ * comes first because a Roku TV also answers on ports the others use
+ * for casting.
+ *
+ * @type list
+ */
+var SIGNATURES = [
+  [8060, PROTOCOLS.ROKU],
+  [6466, PROTOCOLS.ANDROID_TV],
+  [4123, PROTOCOLS.CLASSIC],
+]
+
+/**
+ * What connecting to a port found.
+ *
+ * @type dict
+ */
+var PORT_STATE = { OPEN: 'open', CLOSED: 'closed', SILENT: 'silent' }
+
+/**
+ * Tries to connect to one port.
+ *
+ * @param string host
+ * @param number port
+ * @param number timeout: milliseconds
+ * @returns string a `PORT_STATE`: `OPEN` when something listens,
+ *    `CLOSED` when the host turned the connection away, and `SILENT`
+ *    when nothing answered at all, which usually means no such host
+ */
+def check_port(host: string, port: number, timeout: number) {
+  var socket = net.TcpStream()
+  var state = PORT_STATE.OPEN
+  catch {
+    socket.connect('${host}:${port}', timeout)
+  } as error {
+    var message = error.message.lower()
+    state = message.contains('refused') or message.contains('reset')
+        ? PORT_STATE.CLOSED
+        : PORT_STATE.SILENT
+  }
+  catch {
+    socket.close()
+  }
+  return state
+}
+
+/**
+ * Which protocol a host speaks, found by the ports it listens on.
+ *
+ * @param string host
+ * @param ?number timeout: milliseconds for each port, 600 when left out
+ * @returns ?string one of `keys.PROTOCOLS`, or `nil` for none
+ */
+def identify(host: string, timeout: ?number) {
+  var wait = timeout == nil ? 600 : timeout
+  for signature in SIGNATURES {
+    var state = check_port(host, signature[0], wait)
+    if state == PORT_STATE.OPEN {
+      return signature[1]
+    }
+    if state == PORT_STATE.SILENT {
+      # A host that ignores one port ignores the rest, so waiting out
+      # the others would only slow a scan down.
+      return nil
+    }
+  }
+  return nil
+}
+
+def _text(doc, selector: string) {
+  var node = doc.query_selector(selector)
+  return node == nil ? '' : node.text_content().trim()
+}
+
+/**
+ * Reads a UPnP device description: the XML an SSDP answer points to.
+ *
+ * @param string location: its URL
+ * @returns ?dict `{ name, vendor, model }`, or `nil` when it cannot be
+ *    read
+ */
+def read_description(location: string) {
+  var result = nil
+  catch {
+    var client = http.HttpClient()
+    client.connect_timeout = 1500
+    client.read_timeout = 2500
+    var response = client.get(location)
+    client.close()
+    if response.status == 200 {
+      var doc = html.parse(response.as_text())
+      result = {
+        name: _text(doc, 'friendlyname'),
+        vendor: _text(doc, 'manufacturer'),
+        model: _text(doc, 'modelname'),
+      }
+    }
+  }
+  return result
+}
+
+/**
+ * Turns what discovery heard about one address into a TV record,
+ * asking the TV itself for whatever is missing.
+ *
+ * @param dict candidate: `{ host, protocol, name, model, vendor, id,
+ *    locations }`, any of them but `host` possibly missing
+ * @returns ?dict a TV record, or `nil` when the address is not a TV
+ *    this app can control
+ */
+def resolve(candidate: dict) {
+  var host = candidate.host
+  var details = {
+    id: candidate.get('id'),
+    name: candidate.get('name', ''),
+    model: candidate.get('model', ''),
+    vendor: candidate.get('vendor', ''),
+  }
+
+  for location in candidate.get('locations', []) {
+    var described = read_description(location)
+    if described != nil {
+      for field in ['name', 'vendor', 'model'] {
+        if details[field] == '' {
+          details[field] = described[field]
+        }
+      }
+    }
+  }
+
+  var protocol = candidate.get('protocol')
+  if protocol == nil {
+    protocol = identify(host, 1000)
+  }
+  if protocol == nil {
+    return nil
+  }
+
+  if protocol == PROTOCOLS.ROKU {
+    var tv = RokuTv(host)
+    catch {
+      var info = tv.device_info()
+      details["name"] = info.name
+      details["model"] = info.model
+      details["vendor"] = info.vendor
+      if info.serial != '' {
+        details["id"] = 'roku:${info.serial}'
+      }
+    }
+    tv.close()
+  } else if protocol == PROTOCOLS.ANDROID_TV and details.vendor == '' {
+    # Google TV sets describe themselves for casting on port 8008.
+    var described = read_description('http://${host}:8008/ssdp/device-desc.xml')
+    if described != nil {
+      if details.name == '' {
+        details["name"] = described.name
+      }
+      details["vendor"] = described.vendor
+      if details.model == '' {
+        details["model"] = described.model
+      }
+    }
+  } else if protocol == PROTOCOLS.CLASSIC and details.vendor == '' {
+    details["vendor"] = 'TCL'
+  }
+
+  return make_tv(protocol, host, details)
+}

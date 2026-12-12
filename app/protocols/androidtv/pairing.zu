@@ -1,0 +1,150 @@
+/**
+ * @module pairing
+ *
+ * Pairing with an Android TV or Google TV set. The remote introduces
+ * itself, the TV shows a six character code, and the code typed here
+ * proves to the TV that the person holding this remote can see its
+ * screen. From then on the TV accepts this remote's certificate.
+ */
+
+import .identity { pairing_secret }
+import .link { Link }
+import .messages
+
+/**
+ * Raised when pairing fails. `status` is the TV's status code, when it
+ * sent one.
+ */
+class PairingError < Error {
+  var status
+
+  @new(message: string, status: ?number) {
+    parent(message)
+    self.status = status
+  }
+}
+
+/**
+ * Raised when the code typed does not match the one on the TV.
+ */
+class WrongCodeError < PairingError {}
+
+# How long the TV has to answer each step.
+var _STEP_TIMEOUT = 10
+
+/**
+ * A pairing in progress: from asking the TV for a code to sending the
+ * secret made from it.
+ */
+class Pairing {
+  var _link
+  var _identity
+
+  @new(link, identity) {
+    self._link = link
+    self._identity = identity
+  }
+
+  /**
+   * Connects to the TV and asks it to show a code.
+   *
+   * @param string host: the TV's address
+   * @param Identity identity: this remote's certificate
+   * @param string client_name: the name the TV shows for this remote
+   * @param ?number port: the pairing port, `messages.PAIRING_PORT`
+   *    when left out
+   * @returns Pairing, once the code is on the TV's screen
+   * @throws PairingError When the TV refuses or does not answer
+   * @throws LinkError When the TV cannot be reached
+   */
+  static begin(host: string, identity, client_name: string, port: ?number) {
+    var pairing = Pairing(
+      Link.open(host, port == nil ? messages.PAIRING_PORT : port, identity),
+      identity,
+    )
+    pairing.request_code(client_name)
+    return pairing
+  }
+
+  /**
+   * Introduces this remote and agrees on a code format, after which the
+   * TV shows its code. `begin()` calls this.
+   *
+   * @param string client_name
+   * @throws PairingError When the TV refuses or does not answer
+   */
+  request_code(client_name: string) {
+    catch {
+      self._step(
+        messages.pairing_request(client_name),
+        messages.PAIRING.REQUEST_ACK,
+      )
+      self._step(messages.pairing_options(), messages.PAIRING.OPTIONS)
+      self._step(
+        messages.pairing_configuration(),
+        messages.PAIRING.CONFIGURATION_ACK,
+      )
+    } as error {
+      self._link.close()
+      raise error
+    }
+  }
+
+  # Sends one message and waits for the one that answers it.
+  _step(message: bytes, expected: number) {
+    self._link.send(message)
+    var deadline = time() + _STEP_TIMEOUT
+    while time() < deadline {
+      var reply = self._link.next(deadline - time())
+      if reply == nil {
+        break
+      }
+      var read = messages.read_pairing(reply)
+      if read.status != messages.STATUS.OK {
+        if read.status == messages.STATUS.BAD_SECRET {
+          raise WrongCodeError('the TV did not accept the code', read.status)
+        }
+        raise PairingError(
+          'the TV refused to pair (status ${read.status})',
+          read.status,
+        )
+      }
+      if read.kind == expected {
+        return
+      }
+    }
+    raise PairingError('the TV stopped answering while pairing')
+  }
+
+  /**
+   * Finishes pairing with the code the TV shows.
+   *
+   * @param string code: the six characters on the TV's screen
+   * @throws WrongCodeError When the code does not match the TV's
+   * @throws PairingError When the TV refuses or does not answer
+   */
+  finish(code: string) {
+    var secret = pairing_secret(
+      self._identity.public_key(),
+      self._link.server_key(),
+      code,
+    )
+    if secret == nil {
+      raise WrongCodeError('that is not the code on the TV')
+    }
+    catch {
+      self._step(messages.pairing_secret(secret), messages.PAIRING.SECRET_ACK)
+    } as error {
+      self._link.close()
+      raise error
+    }
+    self._link.close()
+  }
+
+  /**
+   * Gives up on pairing.
+   */
+  cancel() {
+    self._link.close()
+  }
+}

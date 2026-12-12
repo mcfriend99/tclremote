@@ -1,0 +1,219 @@
+/**
+ * Draws the application icon and writes it as `assets/icon.icns`, the
+ * file `[bundle] icon` in `project.toml` names, and as
+ * `assets/icon.png` at 1024 pixels.
+ *
+ * Run it from the project directory after changing the drawing.
+ */
+
+import imagine { * }
+import os
+
+var SIZE = 1024
+var CLEAR = Color(0, 0, 0, 0)
+
+# The icon's body follows Apple's grid: an 824 pixel rounded square in
+# the middle of the 1024 pixel canvas.
+var BODY = { x: 100, y: 100, size: 824, radius: 186 }
+
+# The remote, before it is tilted.
+var REMOTE = { x: 367, y: 300, width: 290, height: 580 }
+var MIDDLE = 512
+
+def body_mask() {
+  return Image(SIZE, SIZE, CLEAR).fill_rounded_rect(
+    BODY.x,
+    BODY.y,
+    BODY.size,
+    BODY.size,
+    BODY.radius,
+    'white',
+  )
+}
+
+def background() {
+  var layer = Image(SIZE, SIZE, CLEAR)
+  layer.linear_gradient(
+    BODY.x,
+    BODY.y,
+    BODY.x + BODY.size,
+    BODY.y + BODY.size,
+    ['#4a5ee8', '#28307e', '#141737'],
+  )
+  layer.radial_gradient(
+    300,
+    220,
+    640,
+    [
+      [0, Color(255, 255, 255, 70)],
+      [1, Color(255, 255, 255, 0)],
+    ],
+    { blend: true },
+  )
+  return layer.mask(body_mask())
+}
+
+def remote_shape(color) {
+  return Image(SIZE, SIZE, CLEAR).fill_rounded_rect(
+    REMOTE.x,
+    REMOTE.y,
+    REMOTE.width,
+    REMOTE.height,
+    REMOTE.width / 2,
+    color,
+  )
+}
+
+# Arcs above the remote's top end, for the signal it sends.
+def waves(layer) {
+  var top = REMOTE.y
+  var arcs = [
+    [62, 230],
+    [108, 170],
+    [154, 110],
+  ]
+  for arc in arcs {
+    layer.arc(
+      MIDDLE,
+      top,
+      arc[0],
+      arc[0],
+      232,
+      308,
+      Color(255, 255, 255, arc[1]),
+      { thickness: 22 },
+    )
+  }
+}
+
+def chevron(layer, x, y, dx, dy) {
+  # A small triangle pointing along (dx, dy).
+  var size = 16
+  layer.fill_polygon([
+    [x + dx * size, y + dy * size],
+    [x - dx * size * 0.6 - dy * size, y - dy * size * 0.6 - dx * size],
+    [x - dx * size * 0.6 + dy * size, y - dy * size * 0.6 + dx * size],
+  ], '#6b7689')
+}
+
+def remote() {
+  var face = Image(SIZE, SIZE, CLEAR)
+  face.linear_gradient(0, REMOTE.y, 0, REMOTE.y + REMOTE.height, [
+    '#ffffff',
+    '#cfd5e1',
+  ])
+  face.mask(remote_shape('white'))
+
+  # Power.
+  face.fill_circle(MIDDLE, 380, 36, '#ef4444')
+  face.arc(MIDDLE, 383, 17, 17, -55, 235, 'white', { thickness: 7 })
+  face.line(MIDDLE, 360, MIDDLE, 382, 'white', { thickness: 7 })
+
+  # The ring of arrows around OK.
+  face.fill_circle(MIDDLE, 540, 102, '#e4e8f0')
+  face.circle(MIDDLE, 540, 102, '#c3cad7', { thickness: 4 })
+  chevron(face, MIDDLE, 464, 0, -1)
+  chevron(face, MIDDLE, 616, 0, 1)
+  chevron(face, 436, 540, -1, 0)
+  chevron(face, 588, 540, 1, 0)
+  face.fill_circle(MIDDLE, 540, 46, '#3b82f6')
+  face.fill_circle(MIDDLE - 10, 528, 20, Color(255, 255, 255, 55))
+
+  # Back and Home, then volume and channel.
+  for x in [452, 572] {
+    face.fill_circle(x, 682, 25, '#d3d9e4')
+    face.circle(x, 682, 25, '#b9c1cf', { thickness: 3 })
+    face.fill_rounded_rect(x - 20, 730, 40, 96, 20, '#d3d9e4')
+    face.rounded_rect(x - 20, 730, 40, 96, 20, '#b9c1cf', { thickness: 3 })
+  }
+  return face
+}
+
+def tilted(layer, degrees) {
+  var turned = layer.rotate(degrees, CLEAR)
+  var x = ((turned.width() - SIZE) / 2).floor()
+  var y = ((turned.height() - SIZE) / 2).floor()
+  return turned.crop(x, y, SIZE, SIZE)
+}
+
+def draw() {
+  var icon = Image(SIZE, SIZE, CLEAR)
+
+  var shadow = Image(SIZE, SIZE, CLEAR)
+  shadow.fill_rounded_rect(
+    BODY.x,
+    BODY.y + 12,
+    BODY.size,
+    BODY.size,
+    BODY.radius,
+    Color(0, 0, 0, 120),
+  )
+  shadow.blur(14)
+  icon.draw_image(shadow, 0, 0)
+  icon.draw_image(background(), 0, 0)
+
+  var group = Image(SIZE, SIZE, CLEAR)
+  var drop = remote_shape(Color(0, 0, 0, 150))
+  var lowered = Image(SIZE, SIZE, CLEAR).draw_image(drop, 0, 22)
+  lowered.blur(22)
+  group.draw_image(lowered, 0, 0)
+  waves(group)
+  group.draw_image(remote(), 0, 0)
+
+  var placed = tilted(group, 14)
+  placed.mask(body_mask())
+  icon.draw_image(placed, 0, 0)
+  return icon
+}
+
+# A big-endian 32-bit length.
+def u32(value: number) {
+  return bytes([
+    (value >> 24) & 255,
+    (value >> 16) & 255,
+    (value >> 8) & 255,
+    value & 255,
+  ])
+}
+
+# The `.icns` types, each a PNG at the size given.
+var ICNS_TYPES = [
+  ['icp4', 16],
+  ['icp5', 32],
+  ['icp6', 64],
+  ['ic07', 128],
+  ['ic08', 256],
+  ['ic09', 512],
+  ['ic10', 1024],
+  ['ic11', 32],
+  ['ic12', 64],
+  ['ic13', 256],
+  ['ic14', 512],
+]
+
+def icns(master) {
+  var pngs = {}
+  var body = bytes(0)
+  for entry in ICNS_TYPES {
+    var size = entry[1]
+    if !pngs.contains(size) {
+      var image = size == SIZE ? master : master.resize(size, size, LANCZOS)
+      pngs[size] = image.to_png()
+    }
+    var png = pngs[size]
+    body.extend(entry[0].to_bytes())
+    body.extend(u32(png.length() + 8))
+    body.extend(png)
+  }
+  var out = bytes(0)
+  out.extend('icns'.to_bytes())
+  out.extend(u32(body.length() + 8))
+  out.extend(body)
+  return out
+}
+
+var master = draw()
+os.create_dir('assets', 0c755, true)
+master.save('assets/icon.png')
+file('assets/icon.icns', 'wb').write(icns(master))
+echo 'Wrote assets/icon.png and assets/icon.icns'

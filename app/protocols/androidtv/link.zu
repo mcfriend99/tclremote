@@ -1,0 +1,206 @@
+/**
+ * @module link
+ *
+ * A TLS connection to the TV that carries length-framed messages. The
+ * TV's certificate is self-signed, so it is not checked against any
+ * authority: pairing is what makes the two ends trust each other.
+ */
+
+import net
+import net.tls
+import os
+
+import ....support.der
+import ....support.protobuf { frame, unframe }
+
+/**
+ * Raised when the connection to the TV fails or ends.
+ */
+class LinkError < Error {}
+
+/**
+ * Raised when the TV refuses this remote's certificate, which means it
+ * has not been paired, or the pairing was removed on the TV.
+ */
+class NotPairedError < LinkError {}
+
+/**
+ * One open connection.
+ */
+class Link {
+  var _stream
+  var _buffer
+  var _closed = false
+
+  @new(stream) {
+    self._stream = stream
+    self._buffer = bytes(0)
+  }
+
+  /**
+   * Connects and completes the TLS handshake, presenting `identity`.
+   *
+   * @param string host: the TV's address
+   * @param number port
+   * @param Identity identity
+   * @param ?number timeout: milliseconds for connecting and for the
+   *    handshake, 5000 when left out
+   * @returns Link
+   * @throws LinkError When the TV cannot be reached
+   * @throws NotPairedError When the TV turns the certificate away
+   */
+  static open(host: string, port: number, identity, timeout: ?number) {
+    var wait = timeout == nil ? 5000 : timeout
+    var tcp = net.TcpStream()
+    catch {
+      tcp.connect('${host}:${port}', wait)
+    } as error {
+      raise LinkError('cannot reach ${host}:${port}: ${error.message}')
+    }
+    tcp.set_read_timeout(wait)
+    tcp.set_write_timeout(wait)
+    tcp.set_nodelay(true)
+
+    var config = tls.TlsConfig()
+    config.set_insecure(true)
+    config.set_cert_chain(identity.certificate_pem, identity.key_pem)
+
+    var stream = nil
+    catch {
+      stream = tls.TlsStream.connect(tcp, config, host)
+    } as error {
+      raise NotPairedError(
+        'the TV ended the secure handshake: ${error.message}',
+      )
+    }
+    stream.set_non_blocking(true)
+    return Link(stream)
+  }
+
+  /**
+   * The TV's public key, for working out the pairing secret.
+   *
+   * @returns dict `{ modulus, exponent }`
+   */
+  server_key() {
+    return der.certificate_public_key(self._stream.peer_certificate().der())
+  }
+
+  /**
+   * Sends one message.
+   *
+   * @param bytes message
+   * @throws LinkError When the connection has gone
+   */
+  send(message: bytes) {
+    var data = frame(message)
+    catch {
+      # Messages are a few dozen bytes, so the socket's buffer always
+      # has room for one, but a write may still need a retry while TLS
+      # flushes what it holds.
+      var offset = 0
+      var tries = 0
+      while offset < data.length() {
+        var written = self._stream.try_write(data, offset)
+        offset += written
+        if written == 0 {
+          tries++
+          if tries > 200 {
+            raise LinkError('the TV stopped accepting data')
+          }
+          os.sleep(0.005)
+        }
+      }
+      while self._stream.try_flush() == false {
+        tries++
+        if tries > 200 {
+          raise LinkError('the TV stopped accepting data')
+        }
+        os.sleep(0.005)
+      }
+    } as error {
+      self._closed = true
+      raise LinkError('sending failed: ${error.message}')
+    }
+  }
+
+  /**
+   * The messages that have arrived, without waiting for more.
+   *
+   * @returns list of bytes
+   * @throws LinkError When the TV closed the connection or it failed
+   */
+  receive() {
+    while true {
+      var chunk = nil
+      catch {
+        chunk = self._stream.try_read(4096)
+      } as error {
+        self._closed = true
+        raise LinkError('the connection failed: ${error.message}')
+      }
+      if chunk == nil {
+        break
+      }
+      if chunk.length() == 0 {
+        self._closed = true
+        raise LinkError('the TV closed the connection')
+      }
+      self._buffer.extend(chunk)
+    }
+    var parts = unframe(self._buffer)
+    self._buffer = parts.rest
+    return parts.messages
+  }
+
+  /**
+   * Waits for the next message, up to `seconds`.
+   *
+   * @param number seconds
+   * @returns ?bytes the message, or `nil` when none came in time
+   * @throws LinkError When the connection ends while waiting
+   */
+  next(seconds: number) {
+    var deadline = time() + seconds
+    while true {
+      var messages = self.receive()
+      if !messages.is_empty() {
+        # Anything after the first stays framed in the buffer for the
+        # next call.
+        var rest = bytes(0)
+        iter var i = 1; i < messages.length(); i++ {
+          rest.extend(frame(messages[i]))
+        }
+        rest.extend(self._buffer)
+        self._buffer = rest
+        return messages[0]
+      }
+      if time() >= deadline {
+        return nil
+      }
+      os.sleep(0.02)
+    }
+  }
+
+  /**
+   * Whether the connection has failed or been closed.
+   *
+   * @returns bool
+   */
+  is_closed() {
+    return self._closed
+  }
+
+  /**
+   * Closes the connection. Closing twice does nothing.
+   */
+  close() {
+    if self._closed {
+      return
+    }
+    self._closed = true
+    catch {
+      self._stream.close_now()
+    }
+  }
+}

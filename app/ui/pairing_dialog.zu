@@ -1,0 +1,184 @@
+/**
+ * @module pairing_dialog
+ *
+ * The sheet for pairing with a Google TV or Android TV set: the TV
+ * shows a six character code, and it is typed here.
+ */
+
+import zug { * }
+
+var _muted = TextStyle({ color: Color.system('secondary_label') })
+
+/**
+ * Asks the TV for a code and takes it. Closes with `true` once paired,
+ * or `nil` when cancelled.
+ */
+class PairingDialog < StatefulWidget {
+  /**
+   * @type TvLink
+   */
+  var link
+
+  /**
+   * @type function
+   */
+  var close
+
+  @new(link, close: function) {
+    self.link = link
+    self.close = close
+  }
+
+  create_state() {
+    return PairingDialogState()
+  }
+}
+
+class PairingDialogState < State {
+  var code
+  var _listener
+
+  init_state() {
+    self.code = TextController('')
+    var link = self.widget.link
+    self._listener = @{
+      if link.pairing == 'done' {
+        link.pairing = nil
+        self.widget.close(true)
+      } else if self.mounted() {
+        if link.pairing == 'wrong_code' {
+          self.code.select_all()
+        }
+        self.set_state(@{})
+      }
+    }
+    link.add_listener(self._listener)
+    link.start_pairing()
+  }
+
+  dispose() {
+    self.widget.link.remove_listener(self._listener)
+    self.code.dispose()
+  }
+
+  submit() {
+    var text = self.code.text().trim()
+    if text.length() == 6 {
+      self.widget.link.submit_code(text)
+    }
+  }
+
+  cancel() {
+    self.widget.link.cancel_pairing()
+    self.widget.close(nil)
+  }
+
+  build(context) {
+    var link = self.widget.link
+    var stage = link.pairing
+    var busy = stage == 'asking' or stage == nil
+    var failed = stage == 'failed'
+
+    var status = nil
+    if busy {
+      status = Row(
+        [
+          Spinner({ size: ControlSize.SMALL }),
+          Text('Waiting for the TV…', { style: _muted }),
+        ],
+        { spacing: 8 },
+      )
+    } else if stage == 'wrong_code' {
+      status = Text('That code does not match. Check the TV and try again.', {
+        style: TextStyle({ color: Color.system('red') }),
+      })
+    } else if failed {
+      status = Text('Pairing did not finish: ${link.pairing_message}', {
+        style: TextStyle({ color: Color.system('red') }),
+      })
+    } else {
+      status = Text('Type the code shown on the TV.', { style: _muted })
+    }
+
+    var field = TextField({
+      controller: self.code,
+      placeholder: 'A1B2C3',
+      max_length: 6,
+      autofocus: true,
+      enabled: !busy and !failed,
+      align: TextAlign.CENTER,
+      style: TextStyle({ size: 22, design: FontDesign.MONOSPACED }),
+      input_filter: @(text) => text.upper().replace('/[^0-9A-F]/', ''),
+      on_submitted: @(text) {
+        self.submit()
+      },
+      accessibility_identifier: 'pairing-code',
+    })
+
+    var actions = Row(
+      [
+        failed
+            ? Button('Try Again', {
+                on_pressed: @{
+                  self.code.clear()
+                  link.start_pairing()
+                },
+              })
+            : Gap(0),
+        Spacer(),
+        Button('Cancel', {
+          role: ButtonRole.CANCEL,
+          on_pressed: @{
+            self.cancel()
+          },
+        }),
+        Button('Pair', {
+          role: ButtonRole.PRIMARY,
+          on_pressed: busy or failed
+              ? nil
+              : @{
+                  self.submit()
+                },
+        }),
+      ],
+      { spacing: 8 },
+    )
+
+    return Box({
+      width: 380,
+      padding: EdgeInsets.all(20),
+      child: Column(
+        [
+          Row(
+            [
+              Icon('tv', { size: 28, color: Color.system('accent') }),
+              Expanded(
+                Column(
+                  [
+                    Text('Pair with ${link.tv.name}', {
+                      style: TextStyle({
+                        size: 15,
+                        weight: FontWeight.SEMIBOLD,
+                      }),
+                    }),
+                    Text(
+                      'The TV needs to know this Mac before it takes commands. ' +
+                          'You only do this once.',
+                      { style: _muted },
+                    ),
+                  ],
+                  { spacing: 2, align_items: AlignItems.START },
+                ),
+              ),
+            ],
+            { spacing: 12, align_items: AlignItems.START },
+          ),
+          field,
+          status,
+          actions,
+        ],
+        { spacing: 14, align_items: AlignItems.STRETCH },
+      ),
+    })
+  }
+}

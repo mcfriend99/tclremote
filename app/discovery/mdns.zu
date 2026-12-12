@@ -1,0 +1,204 @@
+/**
+ * @module mdns
+ *
+ * Multicast DNS browsing, as Bonjour does it, with the DNS wire format
+ * from `net.resolver`. Questions go to the mDNS group from an ordinary
+ * port, which makes responders answer straight back to that port, so
+ * nothing has to share port 5353 with the system's own responder.
+ */
+
+import net
+import net.resolver
+
+var _GROUP = '224.0.0.251:5353'
+var _PTR = 12
+var _SRV = 33
+var _TXT = 16
+var _A = 1
+
+# Class IN with the top bit set, asking for a unicast answer.
+var _UNICAST_IN = 0x8001
+
+/**
+ * Services TVs advertise that this app looks for.
+ *
+ * @type dict
+ */
+var SERVICES = {
+  ANDROID_TV_REMOTE: '_androidtvremote2._tcp.local',
+  GOOGLE_CAST: '_googlecast._tcp.local',
+}
+
+/**
+ * Undoes DNS escapes in a name, such as `\032` for a space.
+ *
+ * @param string text
+ * @returns string
+ */
+def unescape(text: string) {
+  # A decimal escape stands for one byte, and a name in UTF-8 spreads a
+  # character over several, so the name is rebuilt as bytes.
+  var out = bytes(0)
+  var i = 0
+  while i < text.length() {
+    var c = text[i]
+    if c == '\\' and
+        i + 3 < text.length() and
+        text[i + 1, i + 4].match('/^[0-9]{3}$/') != false {
+      out.append(text[i + 1, i + 4].to_number())
+      i += 4
+    } else if c == '\\' and i + 1 < text.length() {
+      out.extend(text[i + 1])
+      i += 2
+    } else {
+      out.extend(c)
+      i++
+    }
+  }
+  return out.to_string()
+}
+
+def _strip_dot(name: string) {
+  return name.ends_with('.') ? name[0, name.length() - 1] : name
+}
+
+/**
+ * Reads the TXT strings of a record into a dictionary.
+ *
+ * @param list strings: such as `['fn=Living Room', 'md=TV']`
+ * @returns dict
+ */
+def txt_fields(strings: list) {
+  var fields = {}
+  for entry in strings {
+    var equals = entry.index_of('=')
+    if equals > 0 {
+      fields[entry[0, equals].lower()] = entry[equals + 1, entry.length()]
+    }
+  }
+  return fields
+}
+
+/**
+ * Asks the network for instances of `services` and gathers what comes
+ * back.
+ *
+ * @param list services: service names, such as
+ *    `_androidtvremote2._tcp.local`
+ * @param ?number seconds: how long to listen, 3 when left out
+ * @returns list of dicts `{ service, instance, host, port, txt }`, one
+ *    for each instance with an IPv4 address
+ */
+def browse(services: list, seconds: ?number) {
+  var listen = seconds == nil ? 3 : seconds
+  var records = []
+  var senders = {}
+
+  var socket = net.UdpSocket()
+  catch {
+    socket.bind('0.0.0.0:0')
+    socket.set_multicast_ttl_v4(255)
+    socket.set_read_timeout(200)
+  } as error {
+    return []
+  }
+
+  var options = { recursion: false, edns: false, udp_size: 0, dnssec: false }
+  var deadline = time() + listen
+  var sends = 0
+  var next_send = time()
+
+  while time() < deadline {
+    if sends < 3 and time() >= next_send {
+      for service in services {
+        catch {
+          socket.send_to(
+            resolver.build_query(0, service, _PTR, _UNICAST_IN, options),
+            _GROUP,
+          )
+        }
+      }
+      sends++
+      next_send = time() + 0.8
+    }
+
+    var packet = nil
+    catch {
+      packet = socket.peek_from(9000)
+      socket.receive_from(9000)
+    }
+    if packet == nil {
+      continue
+    }
+
+    var message = nil
+    catch {
+      message = resolver.parse_message(packet.data)
+    }
+    if message == nil {
+      continue
+    }
+    var sender = packet.address.ip().to_string()
+    for record in message.answers + message.additionals {
+      records.append(record)
+      senders[_strip_dot(record.name).lower()] = sender
+    }
+  }
+  socket.close()
+  return _assemble(services, records, senders)
+}
+
+# Puts PTR, SRV, TXT and A records together into one entry for each
+# instance of a wanted service.
+def _assemble(services: list, records: list, senders: dict) {
+  var wanted = services.map(@(service) => service.lower())
+  var instances = {}
+  var services_of = {}
+  var addresses = {}
+  var targets = {}
+  var ports = {}
+  var texts = {}
+
+  for record in records {
+    var name = _strip_dot(record.name).lower()
+    if record.type == _PTR and wanted.contains(name) {
+      var instance = _strip_dot(record.data)
+      instances[instance.lower()] = instance
+      services_of[instance.lower()] = name
+    } else if record.type == _SRV {
+      targets[name] = _strip_dot(record.data.target).lower()
+      ports[name] = record.data.port
+    } else if record.type == _TXT {
+      texts[name] = txt_fields(record.data)
+    } else if record.type == _A {
+      addresses[name] = record.data
+    }
+  }
+
+  var found = []
+  for key, instance in instances {
+    var service = services_of[key]
+    var target = targets.get(key)
+    var host = target == nil ? nil : addresses.get(target)
+    if host == nil {
+      # Without an address record, the instance's own announcement
+      # came from the device itself.
+      host = senders.get(key)
+    }
+    if host == nil {
+      continue
+    }
+    var label = instance
+    if label.lower().ends_with('.' + service) {
+      label = label[0, label.length() - service.length() - 1]
+    }
+    found.append({
+      service,
+      instance: unescape(label),
+      host,
+      port: ports.get(key),
+      txt: texts.get(key, {}),
+    })
+  }
+  return found
+}

@@ -1,0 +1,440 @@
+/**
+ * @module remote
+ *
+ * The remote control itself: the keys, laid out as on a TV remote, and
+ * panels for the number pad, apps and typing.
+ */
+
+import zug { * }
+
+import ..tv.keys { ANDROID_TV_APPS, CLASSIC_APPS, PROTOCOLS, ROKU_INPUTS, key }
+import .remote_key { FACES, RemoteKey }
+
+var _muted = TextStyle({ size: 11, color: Color.system('secondary_label') })
+
+/**
+ * The panels below the keys.
+ *
+ * @type list
+ */
+var PANELS = ['Numbers', 'Apps', 'Type']
+
+/**
+ * The remote for one TV, built from its `TvLink`.
+ */
+class RemotePanel < StatefulWidget {
+  /**
+   * @type TvLink
+   */
+  var link
+
+  /**
+   * @param TvLink link
+   * @param ?dict options: `key`
+   */
+  @new(link, options: ?dict) {
+    self.link = link
+    self.key = options == nil ? nil : options.get('key')
+  }
+
+  create_state() {
+    return RemotePanelState()
+  }
+}
+
+class RemotePanelState < State {
+  var panel = 0
+  var typed
+  var app_link
+
+  init_state() {
+    self.typed = TextController('')
+    self.app_link = TextController('')
+  }
+
+  dispose() {
+    self.typed.dispose()
+    self.app_link.dispose()
+  }
+
+  protocol() {
+    return self.widget.link.tv.protocol
+  }
+
+  # A key from the catalogue, disabled when this TV has no such button.
+  button(id: string, options: ?dict) {
+    var entry = key(id)
+    var link = self.widget.link
+    var o = options == nil ? {} : options.clone()
+    if o.get('symbol') == nil and o.get('text') == nil {
+      o['symbol'] = entry.symbol
+      o['text'] = entry.text
+    }
+    var on_press = entry.supports(self.protocol())
+        ? @{
+            link.press(id)
+          }
+        : nil
+    return RemoteKey(id, entry.label, on_press, o)
+  }
+
+  top_row() {
+    return Row(
+      [
+        self.button('POWER', { color: Color.system('red'), ink: Color.WHITE }),
+        Spacer(),
+        self.button('INPUT'),
+        self.button('SETTINGS'),
+        self.button('ASSISTANT'),
+      ],
+      { spacing: 12 },
+    )
+  }
+
+  dpad() {
+    var clear = {
+      color: Color.TRANSPARENT,
+      width: 60,
+      height: 60,
+      symbol_size: 22,
+    }
+    var ring = Box({
+      width: 216,
+      height: 216,
+      radius: 108,
+      color: FACES.NORMAL,
+    })
+    var grid = Box({
+      width: 216,
+      height: 216,
+      child: Grid(
+        [
+          Box({}),
+          Center(self.button('UP', clear)),
+          Box({}),
+          Center(self.button('LEFT', clear)),
+          Center(
+            self.button('OK', {
+              width: 76,
+              height: 76,
+              color: Color.system('accent').with_alpha(0.85),
+              ink: Color.WHITE,
+            }),
+          ),
+          Center(self.button('RIGHT', clear)),
+          Box({}),
+          Center(self.button('DOWN', clear)),
+          Box({}),
+        ],
+        { columns: 3, row_height: 72 },
+      ),
+    })
+    return Center(Stack([ring, grid]))
+  }
+
+  nav_row() {
+    return Row(
+      [self.button('BACK'), self.button('HOME'), self.button('MENU')],
+      { justify: Justify.SPACE_EVENLY },
+    )
+  }
+
+  # A tall rounded bar holding two keys and a label, like the volume
+  # and channel rockers on a remote.
+  rocker(up: string, label: string, down: string) {
+    var clear = { color: Color.TRANSPARENT, width: 52, height: 52 }
+    return Box({
+      width: 58,
+      height: 150,
+      radius: 29,
+      color: FACES.NORMAL,
+      child: Column(
+        [
+          self.button(up, clear),
+          Text(label, { style: _muted }),
+          self.button(down, clear),
+        ],
+        { justify: Justify.SPACE_BETWEEN },
+      ),
+    })
+  }
+
+  rockers() {
+    return Row(
+      [
+        self.rocker('VOLUME_UP', 'VOL', 'VOLUME_DOWN'),
+        Column(
+          [self.button('MUTE'), self.button('INFO'), self.button('GUIDE')],
+          { spacing: 2 },
+        ),
+        self.rocker('CHANNEL_UP', 'CH', 'CHANNEL_DOWN'),
+      ],
+      { justify: Justify.SPACE_EVENLY },
+    )
+  }
+
+  media_row() {
+    var small = { width: 44, height: 44, symbol_size: 15 }
+    return Row(
+      [
+        self.button('PREVIOUS', small),
+        self.button('REWIND', small),
+        self.button('PLAY_PAUSE', small),
+        self.button('FAST_FORWARD', small),
+        self.button('NEXT', small),
+        self.button('STOP', small),
+      ],
+      { justify: Justify.SPACE_EVENLY },
+    )
+  }
+
+  numbers() {
+    var pad = { width: 64, height: 40, symbol_size: 15 }
+    var digits = []
+    for digit in [1, 2, 3, 4, 5, 6, 7, 8, 9] {
+      digits.append(Center(self.button('DIGIT_${digit}', pad)))
+    }
+    digits.append(Center(self.button('CAPTIONS', pad)))
+    digits.append(Center(self.button('DIGIT_0', pad)))
+    digits.append(Center(self.button('EXIT', pad)))
+
+    var colours = Row(
+      [
+        self.button('RED', {
+          width: 56,
+          height: 22,
+          color: Color.system('red'),
+        }),
+        self.button('GREEN', {
+          width: 56,
+          height: 22,
+          color: Color.system('green'),
+        }),
+        self.button('YELLOW', {
+          width: 56,
+          height: 22,
+          color: Color.system('yellow'),
+        }),
+        self.button('BLUE', {
+          width: 56,
+          height: 22,
+          color: Color.system('blue'),
+        }),
+      ],
+      { justify: Justify.SPACE_EVENLY },
+    )
+
+    return Column(
+      [
+        Grid(digits, { columns: 3, row_height: 46 }),
+        colours,
+        Row([self.button('SEARCH', pad)], { justify: Justify.CENTER }),
+      ],
+      { spacing: 10, align_items: AlignItems.STRETCH },
+    )
+  }
+
+  app_tile(name: string, icon, on_tap: function) {
+    var picture = icon != nil
+        ? Image(ImageSource.memory(icon), {
+            width: 72,
+            height: 54,
+            fit: ImageFit.CONTAIN,
+          })
+        : Box({
+            width: 72,
+            height: 54,
+            radius: 8,
+            color: FACES.NORMAL,
+            child: Center(Icon('play.rectangle', { size: 20 })),
+          })
+    return PointerArea(
+      Box({
+        width: 80,
+        child: Column(
+          [
+            picture,
+            Text(name, {
+              style: _muted,
+              max_lines: 1,
+              overflow: TextOverflow.ELLIPSIS,
+              align: TextAlign.CENTER,
+            }),
+          ],
+          { spacing: 4, shrink_wrap: true },
+        ),
+      }),
+      {
+        on_tap: @(event) {
+          on_tap()
+        },
+        cursor: Cursor.POINTING_HAND,
+        tooltip: 'Open ${name}',
+        accessibility_label: 'Open ${name}',
+        accessibility_identifier: 'app-${name}',
+      },
+    )
+  }
+
+  apps() {
+    var link = self.widget.link
+    var protocol = self.protocol()
+
+    if protocol == PROTOCOLS.ROKU {
+      var tiles = link.apps.map(@(app) {
+        return self.app_tile(app.name, app.get('icon'), @{
+          link.launch(app.id)
+        })
+      })
+      var inputs = ROKU_INPUTS.map(@(input) {
+        return Button(input[0], {
+          size: ControlSize.SMALL,
+          on_pressed: @{
+            link.press_code(input[1])
+          },
+        })
+      })
+      return Column(
+        [
+          Text('Inputs', { style: _muted }),
+          Wrap(inputs, { spacing: 6, run_spacing: 6 }),
+          Text('Apps', { style: _muted }),
+          tiles.is_empty()
+              ? Text('The TV’s apps appear here once it is connected.', {
+                  style: _muted,
+                })
+              : Wrap(tiles, { spacing: 8, run_spacing: 10 }),
+        ],
+        { spacing: 8, align_items: AlignItems.START },
+      )
+    }
+
+    if protocol == PROTOCOLS.ANDROID_TV {
+      var tiles = ANDROID_TV_APPS.map(@(app) {
+        return self.app_tile(app[0], nil, @{
+          link.launch(app[1])
+        })
+      })
+      var open_link = @{
+        var target = self.app_link.text().trim()
+        if !target.is_empty() {
+          link.launch(target)
+        }
+      }
+      return Column(
+        [
+          Wrap(tiles, { spacing: 8, run_spacing: 10 }),
+          Text('Or open a link, which starts the app that handles it:', {
+            style: _muted,
+          }),
+          Row(
+            [
+              Expanded(
+                TextField({
+                  controller: self.app_link,
+                  placeholder: 'https://www.youtube.com/watch?v=…',
+                  on_submitted: @(text) {
+                    open_link()
+                  },
+                  accessibility_identifier: 'app-link',
+                }),
+              ),
+              Button('Open', { on_pressed: open_link }),
+            ],
+            { spacing: 6 },
+          ),
+        ],
+        { spacing: 8, align_items: AlignItems.STRETCH },
+      )
+    }
+
+    var buttons = CLASSIC_APPS.map(@(app) {
+      return Button(app[0], {
+        on_pressed: @{
+          link.press_code(app[1])
+        },
+      })
+    })
+    return Wrap(buttons, { spacing: 6, run_spacing: 6 })
+  }
+
+  typing() {
+    var link = self.widget.link
+    var protocol = self.protocol()
+    if protocol == PROTOCOLS.CLASSIC {
+      return Text(
+        'This TV does not take typed text. Use the number pad and arrows instead.',
+        { style: _muted },
+      )
+    }
+    var send = @{
+      var text = self.typed.text()
+      if !text.is_empty() {
+        link.type_text(text)
+        self.typed.clear()
+      }
+    }
+    var hint = protocol == PROTOCOLS.ANDROID_TV
+        ? 'Fills the text box that has focus on the TV, such as a search box.'
+        : 'Typed into the text box that has focus on the TV, one letter at a time.'
+    return Column(
+      [
+        Text(hint, { style: _muted }),
+        Row(
+          [
+            Expanded(
+              TextField({
+                controller: self.typed,
+                placeholder: 'Text for the TV',
+                on_submitted: @(text) {
+                  send()
+                },
+                accessibility_identifier: 'type-text',
+              }),
+            ),
+            Button('Send', { role: ButtonRole.PRIMARY, on_pressed: send }),
+          ],
+          { spacing: 6 },
+        ),
+        Row(
+          [
+            self.button('BACKSPACE', {
+              width: 44,
+              height: 32,
+              symbol_size: 14,
+            }),
+            self.button('ENTER', { width: 44, height: 32, symbol_size: 14 }),
+          ],
+          { spacing: 8 },
+        ),
+      ],
+      { spacing: 8, align_items: AlignItems.STRETCH },
+    )
+  }
+
+  build(context) {
+    var panels = [self.numbers(), self.apps(), self.typing()]
+    return Column(
+      [
+        self.top_row(),
+        self.dpad(),
+        self.nav_row(),
+        self.rockers(),
+        self.media_row(),
+        Separator(),
+        SegmentedControl(PANELS, self.panel, {
+          on_changed: @(index) {
+            if index != nil {
+              self.set_state(@{
+                self.panel = index
+              })
+            }
+          },
+          accessibility_identifier: 'panels',
+        }),
+        panels[self.panel],
+      ],
+      { spacing: 14, align_items: AlignItems.STRETCH, shrink_wrap: true },
+    )
+  }
+}

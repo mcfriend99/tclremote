@@ -1,0 +1,265 @@
+/**
+ * @module link
+ *
+ * The interface's side of a TV connection. A `TvLink` starts the
+ * worker that talks to the TV, sends it commands, and keeps what the
+ * worker reports as state that widgets watch.
+ */
+
+import zug { Observable, Timer, Duration, Worker }
+
+import ..workers
+
+/**
+ * Starts the real worker for a TV. Tests pass a stand-in with the same
+ * shape: a function taking an `on_message` callback and returning an
+ * object with `send(message)` and `close()`.
+ *
+ * @param function on_message
+ * @returns Worker
+ */
+def start_worker(on_message: function) {
+  return Worker(workers.session_worker, {
+    on_message,
+    on_error: @(error) {
+      on_message({ event: 'status', status: 'offline', message: error.message })
+    },
+  })
+}
+
+/**
+ * One TV, as the interface sees it.
+ */
+class TvLink < Observable {
+  /**
+   * The TV record.
+   * @type dict
+   */
+  var tv
+
+  /**
+   * `connecting`, `connected`, `offline` or `needs_pairing`.
+   * @type string
+   */
+  var status = 'connecting'
+
+  /**
+   * Why the TV is offline, or what it needs.
+   * @type string
+   */
+  var message = ''
+
+  /**
+   * Whether the screen is on, or `nil` when the TV has not said.
+   * @type ?bool
+   */
+  var power
+
+  /**
+   * `{ level, max, muted }`, or `nil` when the TV has not said.
+   * @type ?dict
+   */
+  var volume
+
+  /**
+   * The app in front, or empty when unknown.
+   * @type string
+   */
+  var app = ''
+
+  /**
+   * The TV's own apps, `{ id, name, icon }`, for TVs that list them.
+   * @type list
+   */
+  var apps = []
+
+  /**
+   * Where pairing has got to: `nil` when not pairing, then `asking`,
+   * `code`, `wrong_code`, `failed` or `done`.
+   * @type ?string
+   */
+  var pairing
+
+  /**
+   * More about the pairing stage, such as why it failed.
+   * @type string
+   */
+  var pairing_message = ''
+
+  /**
+   * Something the person should know, shown for a few seconds.
+   * @type string
+   */
+  var notice = ''
+
+  var _worker
+  var _on_change
+  var _notice_timer
+
+  /**
+   * @param dict tv
+   * @param dict setup: `{ identity, client_name }` for the worker
+   * @param function on_change: called with each event that changes
+   *    what the app saves: `identity`, `paired` and `info`
+   * @param ?function starter: makes the worker, `start_worker` when
+   *    left out
+   */
+  @new(tv: dict, setup: dict, on_change: function, starter: ?function) {
+    self.tv = tv
+    self._on_change = on_change
+    var start = starter == nil ? start_worker : starter
+    self._worker = start(@(event) {
+      self.handle(event)
+    })
+    self._worker.send({
+      tv,
+      identity: setup.get('identity'),
+      client_name: setup.get('client_name', 'TCL Remote'),
+    })
+  }
+
+  /**
+   * Takes one event from the worker.
+   *
+   * @param dict event
+   */
+  handle(event: dict) {
+    using event.event {
+      when 'status' {
+        self.status = event.status
+        self.message = event.message
+        if event.status != 'connected' {
+          self.power = nil
+          self.volume = nil
+        }
+      }
+      when 'power' {
+        self.power = event.on
+      }
+      when 'volume' {
+        self.volume = { level: event.level, max: event.max, muted: event.muted }
+      }
+      when 'app' {
+        self.app = event.app
+      }
+      when 'apps' {
+        self.apps = event.apps
+      }
+      when 'pairing' {
+        self.pairing = event.stage
+        self.pairing_message = event.message
+      }
+      when 'notice' {
+        self.show_notice(event.message)
+      }
+      when 'identity', 'paired', 'info' {
+        self._on_change(event)
+      }
+    }
+    self.notify()
+  }
+
+  /**
+   * Shows a message for a few seconds.
+   *
+   * @param string text
+   */
+  show_notice(text: string) {
+    self.notice = text
+    if self._notice_timer != nil {
+      self._notice_timer.cancel()
+    }
+    self._notice_timer = Timer(Duration.seconds(4), @{
+      self.notice = ''
+      self.notify()
+    })
+  }
+
+  /**
+   * Presses a button on the TV's remote.
+   *
+   * @param string key_id: a key id from `tv.keys`
+   */
+  press(key_id: string) {
+    self._worker.send({ op: 'key', key: key_id })
+  }
+
+  /**
+   * Presses a key by the TV's own code for it.
+   *
+   * @param any code
+   */
+  press_code(code) {
+    self._worker.send({ op: 'code', code })
+  }
+
+  /**
+   * Opens an app.
+   *
+   * @param string app: an app id or link, as the TV's kind wants
+   */
+  launch(app: string) {
+    self._worker.send({ op: 'launch', app })
+  }
+
+  /**
+   * Types text into the TV's focused field.
+   *
+   * @param string text
+   */
+  type_text(text: string) {
+    if !text.is_empty() {
+      self._worker.send({ op: 'text', text })
+    }
+  }
+
+  /**
+   * Asks the TV to show a pairing code.
+   */
+  start_pairing() {
+    self.pairing = 'asking'
+    self.pairing_message = ''
+    self.notify()
+    self._worker.send({ op: 'pair' })
+  }
+
+  /**
+   * Finishes pairing with the code the TV shows.
+   *
+   * @param string code
+   */
+  submit_code(code: string) {
+    self.pairing = 'asking'
+    self.notify()
+    self._worker.send({ op: 'pair_code', code: code.trim() })
+  }
+
+  /**
+   * Gives up on pairing.
+   */
+  cancel_pairing() {
+    self.pairing = nil
+    self.notify()
+    self._worker.send({ op: 'pair_cancel' })
+  }
+
+  /**
+   * Connects again now, rather than at the next retry.
+   */
+  reconnect() {
+    self.status = 'connecting'
+    self.message = ''
+    self.notify()
+    self._worker.send({ op: 'reconnect' })
+  }
+
+  /**
+   * Stops the worker. The link is no use afterwards.
+   */
+  close() {
+    if self._notice_timer != nil {
+      self._notice_timer.cancel()
+    }
+    self._worker.close()
+  }
+}

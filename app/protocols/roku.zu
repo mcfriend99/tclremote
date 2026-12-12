@@ -1,0 +1,206 @@
+/**
+ * @module roku
+ *
+ * TCL Roku TVs, through Roku's External Control Protocol: plain HTTP
+ * on port 8060. Every request stands alone, so there is no session to
+ * keep open.
+ *
+ * Newer Roku TVs answer only when Settings > System > Advanced system
+ * settings > Control by mobile apps allows network access, which is
+ * the setting's default.
+ */
+
+import html
+import http
+import url
+
+/**
+ * The port Roku devices listen on.
+ *
+ * @type number
+ */
+var PORT = 8060
+
+/**
+ * Raised when the TV cannot be reached or refuses a request.
+ */
+class RokuError < Error {}
+
+/**
+ * A Roku TV at one address.
+ */
+class RokuTv {
+  var _base = ''
+  var _client
+
+  /**
+   * @param string host: the TV's address
+   * @param ?number port: `PORT` when left out
+   */
+  @new(host: string, port: ?number) {
+    self._base = 'http://${host}:${port == nil ? PORT : port}'
+    self._client = http.HttpClient()
+    self._client.connect_timeout = 2000
+    self._client.read_timeout = 4000
+    self._client.write_timeout = 2000
+    self._client.follow_redirects = false
+  }
+
+  _request(method: string, path: string) {
+    var response = nil
+    catch {
+      response = method == 'POST'
+          ? self._client.post(self._base + path, '')
+          : self._client.get(self._base + path)
+    } as error {
+      raise RokuError('the TV did not answer: ${error.message}')
+    }
+    if response.status == 403 {
+      raise RokuError(
+        'the TV refused control. On the TV, open Settings > System > ' +
+            'Advanced system settings > Control by mobile apps and allow network access.',
+      )
+    }
+    if response.status >= 400 {
+      raise RokuError('the TV answered ${response.status} to ${path}')
+    }
+    return response
+  }
+
+  /**
+   * Presses and lets go of a key.
+   *
+   * @param string key: a Roku key name, such as `Home` or `Lit_a`
+   * @throws RokuError When the TV does not take it
+   */
+  press(key: string) {
+    self._request('POST', '/keypress/${key}')
+  }
+
+  /**
+   * Presses a key and keeps it down until `release()`.
+   *
+   * @param string key
+   */
+  hold(key: string) {
+    self._request('POST', '/keydown/${key}')
+  }
+
+  /**
+   * Lets go of a key `hold()` pressed.
+   *
+   * @param string key
+   */
+  release(key: string) {
+    self._request('POST', '/keyup/${key}')
+  }
+
+  /**
+   * Types text into whatever field has focus on the TV, one character
+   * at a time, as the Roku mobile app does.
+   *
+   * @param string text
+   */
+  type_text(text: string) {
+    for character in text.to_list() {
+      self.press('Lit_' + url.encode(character, true, false))
+    }
+  }
+
+  /**
+   * Starts an app.
+   *
+   * @param string app_id: an id from `apps()`
+   */
+  launch(app_id: string) {
+    self._request('POST', '/launch/${url.encode(app_id, true, false)}')
+  }
+
+  /**
+   * What the TV says about itself.
+   *
+   * @returns dict `{ name, model, vendor, serial, power_on, is_tv }`
+   */
+  device_info() {
+    var doc = html.parse(self._request('GET', '/query/device-info').as_text())
+    var field = @(name) {
+      var node = doc.query_selector(name)
+      return node == nil ? '' : node.text_content().trim()
+    }
+    var name = field('user-device-name')
+    if name.is_empty() {
+      name = field('friendly-device-name')
+    }
+    if name.is_empty() {
+      name = field('default-device-name')
+    }
+    return {
+      name,
+      model: field('friendly-model-name') or field('model-name'),
+      vendor: field('vendor-name'),
+      serial: field('serial-number'),
+      power_on: field('power-mode') == 'PowerOn',
+      is_tv: field('is-tv') == 'true',
+    }
+  }
+
+  /**
+   * The apps and inputs installed, in the TV's own order.
+   *
+   * @returns list of dicts `{ id, name, kind }`, where `kind` is `appl`
+   *    for an app and `tvin` for an input
+   */
+  apps() {
+    var doc = html.parse(self._request('GET', '/query/apps').as_text())
+    return doc.query_selector_all('app').map(@(node) {
+      return {
+        id: node.get_attribute('id'),
+        name: node.text_content().trim(),
+        kind: node.get_attribute('type') or 'appl',
+      }
+    })
+  }
+
+  /**
+   * The name of the app in front, or `nil` on the home screen.
+   *
+   * @returns ?string
+   */
+  active_app() {
+    var doc = html.parse(self._request('GET', '/query/active-app').as_text())
+    var node = doc.query_selector('app')
+    if node == nil {
+      return nil
+    }
+    var name = node.text_content().trim()
+    return name.is_empty() or name == 'Roku' ? nil : name
+  }
+
+  /**
+   * An app's icon, as the image bytes the TV sends.
+   *
+   * @param string app_id
+   * @returns ?bytes the icon, or `nil` when the TV has none
+   */
+  icon(app_id: string) {
+    var response = nil
+    catch {
+      response = self._request(
+        'GET',
+        '/query/icon/${url.encode(app_id, true, false)}',
+      )
+    }
+    if response == nil {
+      return nil
+    }
+    var data = response.as_bytes()
+    return data.length() > 0 ? data : nil
+  }
+
+  /**
+   * Closes the connections kept open for reuse.
+   */
+  close() {
+    self._client.close()
+  }
+}
